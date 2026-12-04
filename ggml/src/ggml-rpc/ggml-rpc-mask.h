@@ -7,9 +7,10 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX512BW__)
 #include <immintrin.h>
 #endif
 
@@ -68,7 +69,14 @@ inline void rpc_mask_pack_bits(const void * data, ggml_type type, int64_t n_elem
     if (type == GGML_TYPE_F16) {
         const uint16_t * p = (const uint16_t *) data;
         int64_t i = 0;
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        for (; i + 32 <= n_elements; i += 32) {
+            const __m512i v = _mm512_loadu_si512((const void *) (p + i));
+            // bit k of the mask = element i + k is drop -> store as 4 bytes
+            const uint32_t drop_mask = (uint32_t) _mm512_cmp_epi16_mask(v, _mm512_set1_epi16((int16_t) 0xFC00), _MM_CMPINT_EQ);
+            memcpy(out + i / 8, &drop_mask, 4);
+        }
+#elif defined(__AVX2__)
         for (; i + 16 <= n_elements; i += 16) {
             const __m256i v = _mm256_loadu_si256((const __m256i *) (p + i));
             const __m256i eq_drop = _mm256_cmpeq_epi16(v, _mm256_set1_epi16((int16_t) 0xFC00));
@@ -88,7 +96,14 @@ inline void rpc_mask_pack_bits(const void * data, ggml_type type, int64_t n_elem
     } else if (type == GGML_TYPE_F32) {
         const uint32_t * p = (const uint32_t *) data;
         int64_t i = 0;
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+        for (; i + 16 <= n_elements; i += 16) {
+            const __m512i v = _mm512_loadu_si512((const void *) (p + i));
+            // bit k of the mask = element i + k is drop -> store as 2 bytes
+            const uint16_t drop_mask = (uint16_t) _mm512_cmp_epi32_mask(v, _mm512_set1_epi32(0xFF800000), _MM_CMPINT_EQ);
+            memcpy(out + i / 8, &drop_mask, 2);
+        }
+#elif defined(__AVX2__)
         for (; i + 8 <= n_elements; i += 8) {
             const __m256i v = _mm256_loadu_si256((const __m256i *) (p + i));
             const __m256i eq_drop = _mm256_cmpeq_epi32(v, _mm256_set1_epi32(0xFF800000));
@@ -132,7 +147,17 @@ inline rpc_mask_kind scan_mask(const void * data, ggml_type type, int64_t n_kv, 
             rpc_mask_row_state st;
             const int64_t row_base = row * n_kv;
             int64_t j = 0;
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            for (; j + 32 <= n_kv; j += 32) {
+                const __m512i v = _mm512_loadu_si512((const void *) (p + row_base + j));
+                const __mmask32 drop_mask = _mm512_cmp_epi16_mask(v, _mm512_set1_epi16((int16_t) 0xFC00), _MM_CMPINT_EQ);
+                const __mmask32 keep_mask = _mm512_cmp_epi16_mask(v, _mm512_setzero_si512(), _MM_CMPINT_EQ);
+                if (((uint32_t) drop_mask | (uint32_t) keep_mask) != 0xFFFFFFFFu) {
+                    return rpc_mask_kind::NOT_BINARY;
+                }
+                rpc_mask_note_chunk(st, j, (uint32_t) drop_mask, 32);
+            }
+#elif defined(__AVX2__)
             for (; j + 16 <= n_kv; j += 16) {
                 const __m256i v = _mm256_loadu_si256((const __m256i *) (p + row_base + j));
                 const __m256i eq_drop = _mm256_cmpeq_epi16(v, _mm256_set1_epi16((int16_t) 0xFC00));
@@ -173,7 +198,17 @@ inline rpc_mask_kind scan_mask(const void * data, ggml_type type, int64_t n_kv, 
             rpc_mask_row_state st;
             const int64_t row_base = row * n_kv;
             int64_t j = 0;
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+            for (; j + 16 <= n_kv; j += 16) {
+                const __m512i v = _mm512_loadu_si512((const void *) (p + row_base + j));
+                const __mmask16 drop_mask = _mm512_cmp_epi32_mask(v, _mm512_set1_epi32(0xFF800000), _MM_CMPINT_EQ);
+                const __mmask16 keep_mask = _mm512_cmp_epi32_mask(v, _mm512_setzero_si512(), _MM_CMPINT_EQ);
+                if (((uint32_t) drop_mask | (uint32_t) keep_mask) != 0xFFFFu) {
+                    return rpc_mask_kind::NOT_BINARY;
+                }
+                rpc_mask_note_chunk(st, j, (uint32_t) drop_mask, 16);
+            }
+#elif defined(__AVX2__)
             for (; j + 8 <= n_kv; j += 8) {
                 const __m256i v = _mm256_loadu_si256((const __m256i *) (p + row_base + j));
                 const __m256i eq_drop = _mm256_cmpeq_epi32(v, _mm256_set1_epi32(0xFF800000));

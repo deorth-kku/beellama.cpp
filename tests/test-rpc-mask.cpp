@@ -156,6 +156,17 @@ int main() {
         assert(bits[1] == 0xAA);
     }
     {
+        // 32 elements exercises the AVX-512 scan/pack path: alternating keep/drop
+        std::vector<uint16_t> data(32);
+        for (int i = 0; i < 32; i++) {
+            data[i] = (i & 1) ? uint16_t(0xFC00) : uint16_t(0x0000);
+        }
+        std::vector<uint8_t> bits;
+        assert(is_binary_mask(data.data(), GGML_TYPE_F16, 32, bits));
+        assert(bits.size() == 4);
+        assert(bits[0] == 0xAA && bits[1] == 0xAA && bits[2] == 0xAA && bits[3] == 0xAA);
+    }
+    {
         // non-binary value (0x3C00 = +1.0) must be rejected
         std::vector<uint16_t> data = { 0x0000, 0x3C00, 0x0000, 0x0000, 0xFC00, 0xFC00, 0xFC00, 0xFC00 };
         std::vector<uint8_t> bits;
@@ -181,6 +192,17 @@ int main() {
         std::vector<uint8_t> bits;
         assert(is_binary_mask(data.data(), GGML_TYPE_F32, N_KV, bits));
         assert(bits[0] == 0xF0);
+    }
+    {
+        // 16 elements exercises the AVX-512 scan/pack path: alternating keep/drop
+        std::vector<uint32_t> data(16);
+        for (int i = 0; i < 16; i++) {
+            data[i] = (i & 1) ? 0xFF800000u : 0x00000000u;
+        }
+        std::vector<uint8_t> bits;
+        assert(is_binary_mask(data.data(), GGML_TYPE_F32, 16, bits));
+        assert(bits.size() == 2);
+        assert(bits[0] == 0xAA && bits[1] == 0xAA);
     }
     {
         // non-binary: +1.0 (0x3F800000) must be rejected
