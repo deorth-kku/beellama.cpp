@@ -1,6 +1,6 @@
 #pragma once
 
-// Fused quantized-KV dequant for the MMA FA kernel: raw q8_0/q4_0/f8_e4m3 cache rows staged with cp.async
+// Fused quantized-KV dequant for the MMA FA kernel: raw q8_0/q4_0/q5_1/f8_e4m3 cache rows staged with cp.async
 // and dequantized into the f16 tiles in-kernel, eliminating the per-call f16 conversion and its compute-buffer scratch.
 // Expressed as partial specializations of upstream's flash_attn_load_tile_impl (fattn-common.cuh) keyed on the source
 // tag types below: upstream's loader machinery stays byte-identical, our specializations can never match upstream's
@@ -17,22 +17,26 @@ constexpr int FATTN_MMA_FUSED_NONE = 0;
 constexpr int FATTN_MMA_FUSED_Q8_0 = 1;
 constexpr int FATTN_MMA_FUSED_Q4_0 = 2;
 constexpr int FATTN_MMA_FUSED_F8_E4M3 = 3;
-// All three block types cover 32 values per block; f8_e4m3 is 1 B/value, its cache scale applied outside the FA op.
+constexpr int FATTN_MMA_FUSED_Q5_1 = 4;
+// All four block types cover 32 values per block; f8_e4m3 is 1 B/value, its cache scale applied outside the FA op.
 constexpr int FATTN_MMA_Q8_0_BLOCK_BYTES = 34;
 constexpr int FATTN_MMA_Q4_0_BLOCK_BYTES = 18;
 constexpr int FATTN_MMA_F8_E4M3_BLOCK_BYTES = 32;
+constexpr int FATTN_MMA_Q5_1_BLOCK_BYTES = 24; // sizeof(block_q5_1): dm + qh[4] + qs[16]
 // Staging row bytes per fused type, single source of truth for the load / dequant / alloc-predictor sites.
 static constexpr __host__ __device__ inline int ggml_cuda_fattn_mma_fused_block_bytes(const int fused) {
     return fused == FATTN_MMA_FUSED_Q4_0 ? FATTN_MMA_Q4_0_BLOCK_BYTES :
+           fused == FATTN_MMA_FUSED_Q5_1 ? FATTN_MMA_Q5_1_BLOCK_BYTES :
            fused == FATTN_MMA_FUSED_F8_E4M3 ? FATTN_MMA_F8_E4M3_BLOCK_BYTES : FATTN_MMA_Q8_0_BLOCK_BYTES;
 }
 // Maps a cache type to its fused kernel template arg (the gate rejects anything else up front).
 static constexpr __host__ __device__ inline int ggml_cuda_fattn_mma_fused_type_from_ggml(const ggml_type type) {
     return type == GGML_TYPE_Q4_0 ? FATTN_MMA_FUSED_Q4_0 :
+           type == GGML_TYPE_Q5_1 ? FATTN_MMA_FUSED_Q5_1 :
            type == GGML_TYPE_F8_E4M3 ? FATTN_MMA_FUSED_F8_E4M3 : FATTN_MMA_FUSED_Q8_0;
 }
 static bool ggml_cuda_fattn_mma_fused_type_supported(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_F8_E4M3;
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_F8_E4M3;
 }
 // Pipelined fused staging: two half-chunks in two slots, same total bytes as one chunk slot (smem and alloc predictor unchanged).
 // The half-chunk row must be whole blocks and 16 B aligned: 8 B cp.async staging (q8_0/q4_0) measured slower than the wait it hides.
@@ -62,10 +66,12 @@ static __device__ __forceinline__ char * flash_attn_ext_f16_stage(half * const _
 // Source tags for the fused flash_attn_load_tile_impl specializations: raw quantized cache rows, never a loaded dtype.
 struct fattn_src_q8_0 {};
 struct fattn_src_q4_0 {};
+struct fattn_src_q5_1 {};
 struct fattn_src_f8_e4m3 {};
 template <int fused> struct fattn_src_of;
 template <> struct fattn_src_of<FATTN_MMA_FUSED_Q8_0>    { using type = fattn_src_q8_0; };
 template <> struct fattn_src_of<FATTN_MMA_FUSED_Q4_0>    { using type = fattn_src_q4_0; };
+template <> struct fattn_src_of<FATTN_MMA_FUSED_Q5_1>    { using type = fattn_src_q5_1; };
 template <> struct fattn_src_of<FATTN_MMA_FUSED_F8_E4M3> { using type = fattn_src_f8_e4m3; };
 
 namespace fattn_fused_detail {
@@ -224,6 +230,57 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_as
                     const uint8_t  n1   = q < 2 ? (uint8_t) ((pair >> 8) & 0xF) : (uint8_t) (pair >> 12);
                     vals[2*l + 0] = __float2half(d * (float) n0 + dm);
                     vals[2*l + 1] = __float2half(d * (float) n1 + dm);
+                }
+                ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, i*stride_tile + (4*(j + blk_off) + q)*4, i), vals);
+            }
+        }
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check,
+          bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check,
+        use_sparse, KV_indirection, use_swizzle, fattn_src_q5_1, half2> {
+    static_assert(use_cp_async, "fused staging requires cp.async");
+    static constexpr int D2 = J / 2;
+
+    static __device__ __forceinline__ void stage(
+            const char * const __restrict__ KV, char * const __restrict__ stage, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        fattn_fused_detail::stage<D2, FATTN_MMA_Q5_1_BLOCK_BYTES, nwarps, I, use_sparse, KV_indirection>(
+            KV, stage, stride_KV, k_VKQ_0, i_sup, indices);
+    }
+    static __device__ __forceinline__ void dequant(
+            const char * const __restrict__ stage, half2 * const __restrict__ tile, const int blk_off = 0) {
+        constexpr int warp_size_v = ggml_cuda_get_physical_warp_size();
+        constexpr int nblk = D2 / 16; // q5_1 blocks per row, 32 values each
+        constexpr int row_bytes = nblk * FATTN_MMA_Q5_1_BLOCK_BYTES;
+#pragma unroll
+        for (int u = threadIdx.y*warp_size_v + threadIdx.x; u < I*nblk; u += nwarps*warp_size_v) {
+            const int i = u / nblk;
+            const int j = u % nblk;
+            const char * const b = stage + i*row_bytes + j*FATTN_MMA_Q5_1_BLOCK_BYTES;
+            const float d  = __half2float(*(const half *) b);        // offset 0
+            const float m  = __half2float(*(const half *) (b + 2));  // offset 2
+            const uint32_t qh = *(const uint32_t *) (b + 4);         // offset 4
+            const uint8_t * const qs = (const uint8_t *) (b + 8);    // offset 8
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                alignas(16) half vals[8];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    // q < 2 takes the low nibbles (values 0..15), q >= 2 the high nibbles (values 16..31);
+                    // the 5-th bit of each value is qh bit (value index), same layout as dequantize_row_q5_1
+                    const int off = 8*(q & 1) + 2*l;
+                    const int v0  = off + (q < 2 ? 0 : 16);
+                    const uint8_t b0 = qs[off];
+                    const uint8_t b1 = qs[off + 1];
+                    const uint8_t lo0 = q < 2 ? (b0 & 0xF) : (b0 >> 4);
+                    const uint8_t lo1 = q < 2 ? (b1 & 0xF) : (b1 >> 4);
+                    const uint8_t hi0 = ((qh >> v0) & 1) << 4;
+                    const uint8_t hi1 = ((qh >> (v0 + 1)) & 1) << 4;
+                    vals[2*l + 0] = __float2half(d * (float) (lo0 | hi0) + m);
+                    vals[2*l + 1] = __float2half(d * (float) (lo1 | hi1) + m);
                 }
                 ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, i*stride_tile + (4*(j + blk_off) + q)*4, i), vals);
             }
