@@ -61,6 +61,32 @@ inline void rpc_mask_note_chunk(rpc_mask_row_state & st, int64_t col, uint32_t d
     }
 }
 
+#if defined(__AVX2__)
+// Compress the duplicated lane bits of a movemask of an epi16 compare result
+// into one bit per lane: lane k sets bits 2k and 2k+1, want bit k.
+inline uint32_t rpc_mask_gather16(uint32_t m) {
+#if defined(__BMI2__)
+    return _pext_u32(m, 0xAAAAAAAAu);
+#else
+    uint32_t x = (m >> 1) & 0x55555555u;
+    x = (x | (x >> 1)) & 0x33333333u;
+    x = (x | (x >> 2)) & 0x0F0F0F0Fu;
+    return (x & 0xFFu) | ((x >> 4) & 0xF0u) | ((x >> 8) & 0xF00u) | ((x >> 12) & 0xF000u);
+#endif
+}
+
+// Same for an epi32 compare result: lane k sets bits 4k..4k+3, want bit k.
+inline uint32_t rpc_mask_gather8(uint32_t m) {
+#if defined(__BMI2__)
+    return _pext_u32(m, 0x88888888u);
+#else
+    uint32_t x = (m >> 3) & 0x11111111u;
+    x = (x | (x >> 3)) & 0x0F0F0F0Fu;
+    return (x & 0x3u) | ((x >> 6) & 0xCu) | ((x >> 12) & 0x30u) | ((x >> 18) & 0xC0u);
+#endif
+}
+#endif
+
 // Pack the drop bits of a binary mask (1 bit/element, 1 = drop). The data is
 // known to be binary, so only the drop values are compared.
 inline void rpc_mask_pack_bits(const void * data, ggml_type type, int64_t n_elements, std::vector<uint8_t> & bits) {
@@ -81,11 +107,9 @@ inline void rpc_mask_pack_bits(const void * data, ggml_type type, int64_t n_elem
             const __m256i v = _mm256_loadu_si256((const __m256i *) (p + i));
             const __m256i eq_drop = _mm256_cmpeq_epi16(v, _mm256_set1_epi16((int16_t) 0xFC00));
             // bit 2k of m is set iff lane k is drop -> pack to bit k
-            const uint32_t m = _mm256_movemask_epi8(eq_drop);
-            out[i / 8]     = (uint8_t) (((m >> 0) & 1u) << 0 | ((m >> 2) & 1u) << 1 | ((m >> 4) & 1u) << 2 | ((m >> 6) & 1u) << 3 |
-                                       ((m >> 8) & 1u) << 4 | ((m >> 10) & 1u) << 5 | ((m >> 12) & 1u) << 6 | ((m >> 14) & 1u) << 7);
-            out[i / 8 + 1] = (uint8_t) (((m >> 16) & 1u) << 0 | ((m >> 18) & 1u) << 1 | ((m >> 20) & 1u) << 2 | ((m >> 22) & 1u) << 3 |
-                                       ((m >> 24) & 1u) << 4 | ((m >> 26) & 1u) << 5 | ((m >> 28) & 1u) << 6 | ((m >> 30) & 1u) << 7);
+            const uint32_t drop_mask = rpc_mask_gather16((uint32_t) _mm256_movemask_epi8(eq_drop));
+            out[i / 8]     = (uint8_t) drop_mask;
+            out[i / 8 + 1] = (uint8_t) (drop_mask >> 8);
         }
 #endif
         for (; i < n_elements; i++) {
@@ -108,9 +132,7 @@ inline void rpc_mask_pack_bits(const void * data, ggml_type type, int64_t n_elem
             const __m256i v = _mm256_loadu_si256((const __m256i *) (p + i));
             const __m256i eq_drop = _mm256_cmpeq_epi32(v, _mm256_set1_epi32(0xFF800000));
             // bit 4k of m is set iff lane k is drop -> pack to bit k
-            const uint32_t m = _mm256_movemask_epi8(eq_drop);
-            out[i / 8] = (uint8_t) (((m >> 0) & 1u) << 0 | ((m >> 4) & 1u) << 1 | ((m >> 8) & 1u) << 2 | ((m >> 12) & 1u) << 3 |
-                                   ((m >> 16) & 1u) << 4 | ((m >> 20) & 1u) << 5 | ((m >> 24) & 1u) << 6 | ((m >> 28) & 1u) << 7);
+            out[i / 8] = (uint8_t) rpc_mask_gather8((uint32_t) _mm256_movemask_epi8(eq_drop));
         }
 #endif
         for (; i < n_elements; i++) {
@@ -167,12 +189,7 @@ inline rpc_mask_kind scan_mask(const void * data, ggml_type type, int64_t n_kv, 
                     return rpc_mask_kind::NOT_BINARY;
                 }
                 // bit 2k of m is set iff lane k is drop -> pack to bit k
-                const uint32_t m = _mm256_movemask_epi8(eq_drop);
-                const uint32_t drop_mask =
-                    ((m >> 0) & 1u) << 0 | ((m >> 2) & 1u) << 1 | ((m >> 4) & 1u) << 2 | ((m >> 6) & 1u) << 3 |
-                    ((m >> 8) & 1u) << 4 | ((m >> 10) & 1u) << 5 | ((m >> 12) & 1u) << 6 | ((m >> 14) & 1u) << 7 |
-                    ((m >> 16) & 1u) << 8 | ((m >> 18) & 1u) << 9 | ((m >> 20) & 1u) << 10 | ((m >> 22) & 1u) << 11 |
-                    ((m >> 24) & 1u) << 12 | ((m >> 26) & 1u) << 13 | ((m >> 28) & 1u) << 14 | ((m >> 30) & 1u) << 15;
+                const uint32_t drop_mask = rpc_mask_gather16((uint32_t) _mm256_movemask_epi8(eq_drop));
                 rpc_mask_note_chunk(st, j, drop_mask, 16);
             }
 #endif
@@ -218,10 +235,7 @@ inline rpc_mask_kind scan_mask(const void * data, ggml_type type, int64_t n_kv, 
                     return rpc_mask_kind::NOT_BINARY;
                 }
                 // bit 4k of m is set iff lane k is drop -> pack to bit k
-                const uint32_t m = _mm256_movemask_epi8(eq_drop);
-                const uint32_t drop_mask =
-                    ((m >> 0) & 1u) << 0 | ((m >> 4) & 1u) << 1 | ((m >> 8) & 1u) << 2 | ((m >> 12) & 1u) << 3 |
-                    ((m >> 16) & 1u) << 4 | ((m >> 20) & 1u) << 5 | ((m >> 24) & 1u) << 6 | ((m >> 28) & 1u) << 7;
+                const uint32_t drop_mask = rpc_mask_gather8((uint32_t) _mm256_movemask_epi8(eq_drop));
                 rpc_mask_note_chunk(st, j, drop_mask, 8);
             }
 #endif

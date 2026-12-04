@@ -28,6 +28,17 @@ if (GGML_SYSTEM_ARCH STREQUAL "x86" AND GGML_AVX512_BW)
     endif()
 endif()
 
+# BMI2 pext shortens the AVX2 mask bit repack in ggml-rpc-mask.h (guarded by
+# __BMI2__). MSVC does not define __BMI2__ under /arch:AVX2 even though it
+# accepts the instructions, so define it manually (same as ggml-cpu).
+if (GGML_SYSTEM_ARCH STREQUAL "x86" AND GGML_BMI2)
+    if (CMAKE_CXX_COMPILER_ID MATCHES "MSVC")
+        target_compile_definitions(ggml-rpc PRIVATE __BMI2__)
+    else()
+        target_compile_options(ggml-rpc PRIVATE -mbmi2)
+    endif()
+endif()
+
 if (WIN32)
     target_link_libraries(ggml-rpc PRIVATE ws2_32)
 endif()
