@@ -2272,34 +2272,48 @@ static bool ggml_cuda_fattn_mma_f16_fused_q_supported(
       flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, true, V_is_K_view, use_sparse, type_K, type_V, KQ, VQ> }
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool V_is_K_view, bool use_sparse>
 static fattn_kernel_t ggml_cuda_fattn_mma_f16_fused_kernel_pick(const int fused_K, const int fused_V, const bool use_logit_softcap) {
-    // Per-side q8_0/q4_0/f8_e4m3 dequant combinations (K x V), indexed by fused_K/V - 1; the softcap-free table serves
+    // Per-side q8_0/q4_0/q5_1/f8_e4m3 dequant combinations (K x V), indexed by fused_K/V - 1; the softcap-free table serves
     // the sparse calls and the dense softcap-free ncols2 = 2/4 cells (see fused_q_supported).
     if constexpr (use_sparse || ncols2 != 8) {
         GGML_ASSERT(!use_logit_softcap); // callers only reach this table for softcap-free ops (see above)
-        constexpr fattn_kernel_t fused_kernel_tab_nosc[3][3] = {
+        constexpr fattn_kernel_t fused_kernel_tab_nosc[4][4] = {
             { FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_Q8_0),
               FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_Q4_0),
-              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_F8_E4M3) },
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_Q5_1) },
             { FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_Q8_0),
               FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_Q4_0),
-              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_F8_E4M3) },
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_Q5_1) },
             { FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_Q8_0),
               FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_Q4_0),
-              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_F8_E4M3) },
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_Q5_1) },
+            { FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_Q8_0),
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_Q4_0),
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_Q5_1) },
         };
         return fused_kernel_tab_nosc[fused_K - 1][fused_V - 1];
     } else {
-        // Per-side q8_0/q4_0/f8_e4m3 dequant combinations (K x V x softcap), indexed by fused_K/V - 1.
-        constexpr fattn_kernel_t fused_kernel_tab[3][3][2] = {
+        // Per-side q8_0/q4_0/q5_1/f8_e4m3 dequant combinations (K x V x softcap), indexed by fused_K/V - 1.
+        constexpr fattn_kernel_t fused_kernel_tab[4][4][2] = {
             { FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_Q8_0),
               FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_Q4_0),
-              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_F8_E4M3) },
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q8_0, FATTN_MMA_FUSED_Q5_1) },
             { FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_Q8_0),
               FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_Q4_0),
-              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_F8_E4M3) },
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q4_0, FATTN_MMA_FUSED_Q5_1) },
             { FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_Q8_0),
               FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_Q4_0),
-              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_F8_E4M3) },
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_F8_E4M3, FATTN_MMA_FUSED_Q5_1) },
+            { FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_Q8_0),
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_Q4_0),
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_F8_E4M3),
+              FATTN_MMA_FUSED_CASE_SC(FATTN_MMA_FUSED_Q5_1, FATTN_MMA_FUSED_Q5_1) },
         };
         return fused_kernel_tab[fused_K - 1][fused_V - 1][use_logit_softcap];
     }
