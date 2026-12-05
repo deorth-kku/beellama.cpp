@@ -1218,9 +1218,27 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
+// LLAMA_PREFETCH_GAP: merge ranges separated by a gap below this threshold (bytes), so the
+// reads are large and sequential; unset keeps the default gap of 0, explicit 0 disables prefetching
+static const char * const llama_prefetch_gap_env = getenv("LLAMA_PREFETCH_GAP");
+static const bool llama_prefetch_disabled = llama_prefetch_gap_env && strtoull(llama_prefetch_gap_env, nullptr, 10) == 0;
+static const size_t llama_prefetch_gap = llama_prefetch_gap_env ? strtoull(llama_prefetch_gap_env, nullptr, 10) : 0;
+
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
-    if (mr.empty()) {
+    static const bool logged = [] {
+        if (llama_prefetch_disabled) {
+            LLAMA_LOG_INFO("llama_prefetch: disabled by LLAMA_PREFETCH_GAP=0\n");
+        } else if (!llama_prefetch_gap_env) {
+            LLAMA_LOG_INFO("llama_prefetch: enabled, gap 0 (default)\n");
+        } else {
+            LLAMA_LOG_INFO("llama_prefetch: enabled, gap %zu bytes\n", llama_prefetch_gap);
+        }
+        return true;
+    }();
+    GGML_UNUSED(logged);
+
+    if (mr.empty() || llama_prefetch_disabled) {
         return;
     }
 
@@ -1257,7 +1275,7 @@ void llama_prefetch(llama_memory_ranges mr) {
         const uintptr_t pointer = (uintptr_t) range.addr;
         const uintptr_t first = pointer / page * page;
         const uintptr_t last = (pointer + range.size + page - 1) / page * page;
-        if (end && first > end) {
+        if (end && first > end + llama_prefetch_gap) {
             mr[n_ranges++] = { (const void *) begin, end - begin };
             end = 0;
         }
