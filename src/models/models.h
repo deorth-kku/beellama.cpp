@@ -3163,6 +3163,10 @@ struct llama_model_qwen4exp : public llama_model_base {
     // if false, the derived model does not use the LM head and builds its own output
     virtual bool has_lm_head() const { return true; }
 
+    // the nodes of one token chunk: 21 measured for all the layers of a 3-layer test model
+    static constexpr uint32_t GRAPH_NODES_PER_CHUNK = 24;
+    uint32_t graph_nodes_per_chunk() const override { return GRAPH_NODES_PER_CHUNK; }
+
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
     protected:
@@ -3200,15 +3204,20 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
-        // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
+        // the indexer query of all tokens and the pooled keys of all blocks
+        struct qsa_idx {
+            ggml_tensor * q      = nullptr;
+            ggml_tensor * pooled = nullptr;
+        };
+
+        // dense self-attention over the cells the QSA mask keeps, per token chunk of inp_kpool
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
+          llm_graph_input_kpool * inp_kpool,
+                  const qsa_idx & idx,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
-                    ggml_tensor * sel,
-                    ggml_tensor * sel_rows,
-                        int64_t   n_sel,
                           float   kq_scale,
                             int   il);
 
@@ -3218,15 +3227,12 @@ struct llama_model_qwen4exp : public llama_model_base {
         // without memory: the ubatch holds the whole sequence, the cells are its tokens
         llm_graph_input_kpool * build_inp_kpool_no_mem();
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
-        // with inp_kpool->n_group > 0: the selected cells per group of n_group tokens in sel_rows [n_res, n_groups]
-        // and each token's mask over its group's list [n_res, n_groups*n_group], the last group padded with -inf rows
-        ggml_tensor * build_qsa_sel(
+        // QSA: pool the new blocks and project the indexer query
+        qsa_idx build_qsa_idx(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                    ggml_tensor ** sel_rows,
                             int   il);
 
         ggml_tensor * build_qsa_sel_no_mem(
@@ -3241,6 +3247,22 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
+                            int   il);
+
+        // QSA: the additive mask [n_kv, chunk.n] of the top blocks and the tail for the token chunk ic of inp_kpool
+        // with inp_kpool->n_group > 0: the mask of each row over its group's list, *sel_rows is set to the lists
+        ggml_tensor * build_qsa_sel(
+          llm_graph_input_kpool * inp_kpool,
+                  const qsa_idx & idx,
+                         size_t   ic,
+              ggml_tensor ** sel_rows,
+                            int   il);
+
+        // QSA: the additive mask [n_kv, chunk.n] of the top blocks and the tail for the token chunk ic of inp_kpool
+        ggml_tensor * build_qsa_sel(
+          llm_graph_input_kpool * inp_kpool,
+                  const qsa_idx & idx,
+                         size_t   ic,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
