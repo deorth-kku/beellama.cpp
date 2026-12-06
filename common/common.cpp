@@ -2494,6 +2494,7 @@ void common_prompt_checkpoint::update_tgt(
 
     data_tgt.resize(ckpt_size);
 
+    COM_DBG("seq %d, reading %.3f MiB of target state\n", seq_id, (float) ckpt_size / 1024 / 1024);
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
@@ -2512,6 +2513,7 @@ void common_prompt_checkpoint::update_dft(
 
     data_dft.resize(ckpt_size);
 
+    COM_DBG("seq %d, reading %.3f MiB of draft state\n", seq_id, (float) ckpt_size / 1024 / 1024);
     const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);

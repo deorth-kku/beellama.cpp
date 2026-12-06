@@ -5,6 +5,11 @@
 #include <climits>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 struct ggml_cuda_batch_copy_descriptor {
     const unsigned char * src;
     unsigned char * dst;
@@ -80,6 +85,31 @@ struct ggml_cuda_batch_copy_mapping {
         }
     }
 };
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Dump allocator state on a transfer sync failure; "out of memory" is ambiguous between VRAM and host memory.
+static void ggml_cuda_log_sync_failure(cudaError_t err, cudaMemcpyKind direction,
+        size_t n_reads, size_t n_reads_kernel, size_t n_reads_small, size_t payload_bytes, size_t cpu_span_bytes) {
+    size_t vram_free = 0, vram_total = 0;
+    (void) cudaMemGetInfo(&vram_free, &vram_total);
+    GGML_LOG_ERROR("%s: %s sync failed after %zu reads (payload = %.2f MiB, %zu small, %zu via kernel, cpu span = %.2f MiB)\n",
+            __func__, direction == cudaMemcpyDeviceToHost ? "D2H" : "H2D", n_reads,
+            payload_bytes / 1024.0 / 1024.0, n_reads_small, n_reads_kernel, cpu_span_bytes / 1024.0 / 1024.0);
+    GGML_LOG_ERROR("%s: vram free/total = %.1f/%.1f MiB\n", __func__,
+            vram_free / 1024.0 / 1024.0, vram_total / 1024.0 / 1024.0);
+#if defined(_WIN32)
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        GGML_LOG_ERROR("%s: commit used/limit = %.1f/%.1f MiB, phys used/total = %.1f/%.1f MiB\n", __func__,
+                (double) (status.ullTotalPageFile - status.ullAvailPageFile) / 1024 / 1024,
+                (double) status.ullTotalPageFile / 1024 / 1024,
+                (double) (status.ullTotalPhys - status.ullAvailPhys) / 1024 / 1024,
+                (double) status.ullTotalPhys / 1024 / 1024);
+    }
+#endif
+}
 #endif
 
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
@@ -197,11 +227,19 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         if (sizes[i] && (!n_reads_kernel || sizes[i] > max_kernel_read_bytes)) {
             void * host = const_cast<void *>(data[i]);
             void * tensor = (char *) tensors[i]->data + offsets[i];
-            CUDA_CHECK(cudaMemcpyAsync(to_host ? host : tensor, to_host ? tensor : host, sizes[i], direction, cudaStreamPerThread));
+            const cudaError_t enqueue_err = cudaMemcpyAsync(to_host ? host : tensor, to_host ? tensor : host, sizes[i], direction, cudaStreamPerThread);
+            if (enqueue_err != cudaSuccess) {
+                GGML_LOG_ERROR("%s: cudaMemcpyAsync enqueue failed for read %zu of %zu (%.2f MiB): %s\n",
+                        __func__, i, n_tensors, sizes[i] / 1024.0 / 1024.0, cudaGetErrorString(enqueue_err));
+            }
         }
     }
     // Wait for transfers before releasing the CPU mapping and descriptor buffers.
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    const cudaError_t sync_err = cudaStreamSynchronize(cudaStreamPerThread);
+    if (sync_err != cudaSuccess) {
+        ggml_cuda_log_sync_failure(sync_err, direction, n_reads, n_reads_kernel, n_reads_small, payload_bytes, end - begin);
+        CUDA_CHECK(sync_err);
+    }
     return true;
 #endif
 }
