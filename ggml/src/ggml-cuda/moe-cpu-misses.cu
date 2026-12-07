@@ -640,12 +640,14 @@ void ggml_cuda_op_moe_cpu_misses(ggml_backend_cuda_context & ctx, ggml_tensor * 
             const dim3 grid(CUDA_MOE_CPU_MISSES_COPY_BLOCKS, p.n_banks);
             // TODO: [TAG_MUL_MAT_ID_SKIP] one pass only while MUL_MAT_ID cannot skip negative ids for all types and batch sizes, see build_moe_ffn
             if (!two_pass) {
+                CUDA_CHECK(cudaGetLastError()); // report a launch failure of the publish now, not at the next sync
                 moe_cpu_misses_copy<<<grid, CUDA_MOE_CPU_MISSES_BLOCK_SIZE, 0, stream>>>(p);
                 moe_cpu_misses_book<<<1, CUDA_MOE_CPU_MISSES_BLOCK_SIZE, p.n_ids_max*sizeof(int32_t), stream>>>(p);
                 return;
             }
             // the misses are copied on a side stream while the hits are computed, the join op waits for the copy
             moe_cpu_misses_events & ev = moe_cpu_misses_events_of(&p);
+            CUDA_CHECK(cudaGetLastError()); // report a launch failure of the publish now, not at the next sync
             cudaStream_t side = ctx.stream(ctx.device, GGML_CUDA_MAX_STREAMS - 1);
             CUDA_CHECK(cudaEventRecord(ev.fork, stream));
             CUDA_CHECK(cudaStreamWaitEvent(side, ev.fork, 0));
