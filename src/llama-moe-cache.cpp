@@ -929,6 +929,7 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        bool has_scales = false; // the experts have separate scale tensors, the single-graph path does not copy them
     };
 
     struct binding {
@@ -1055,6 +1056,8 @@ struct llama_moe_cache::impl {
         int32_t il_last = -1;
     };
     single_graph sg;
+
+    mutable bool scales_warned = false; // the single-graph path was disabled for separate scales, logged once
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -1387,6 +1390,9 @@ struct llama_moe_cache::impl {
                 l.ig      = (int32_t) ig;
                 std::vector<llama_moe_cache_scales> scales;
                 l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+                l.has_scales = std::any_of(scales.begin(), scales.end(), [](const llama_moe_cache_scales & s) {
+                    return s[LLAMA_MOE_CACHE_SCALE_WEIGHT] != nullptr || s[LLAMA_MOE_CACHE_SCALE_INPUT] != nullptr;
+                });
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
@@ -1835,6 +1841,14 @@ struct llama_moe_cache::impl {
             return false;
         }
         if (sg.cpu && !can_cpu_part) {
+            return false;
+        }
+        // the device does not copy the scales of the misses it caches, so the single-graph path would read stale scales
+        if (layers[il].has_scales) {
+            if (!scales_warned) {
+                scales_warned = true;
+                LLAMA_LOG_WARN("%s: the single-graph path is disabled for experts with separate scales, the slot lookups are used\n", __func__);
+            }
             return false;
         }
         // same condition as the slot lookups
