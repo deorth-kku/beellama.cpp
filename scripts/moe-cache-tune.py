@@ -478,6 +478,8 @@ def gguf_tensor_sizes(path):
 def expert_mib(path, shards=()):
     sizes = {}
     for p in model_files(path, shards):
+        if not os.path.exists(p):
+            continue  # a split that only holds the per-layer embedding table may be absent
         sizes.update(gguf_tensor_sizes(p))
     return sum(v for k, v in sizes.items() if EXPS_RE.search(k)) / 2**20
 
@@ -584,6 +586,8 @@ def tune(cmd, out, max_mib):
         # read an mmap'd model once, so that no run reads it from disk
         if not warmed and load_mode in ("auto", "mmap", "mmap+mlock"):
             for p in files:
+                if not os.path.exists(p):
+                    continue  # a split that only holds the per-layer embedding table may be absent
                 with open(p, "rb") as f:
                     while f.read(64 << 20):
                         pass
