@@ -917,6 +917,9 @@ struct llama_moe_cache::impl {
 
         ggml_tensor * lru_dev = nullptr; // I32 on the device when the device caches misses, see ggml_moe_cpu_layer::lru
         std::vector<int32_t> lru_host;
+        // a borrowed group keeps its lru_dev in a buffer of its own, its banks are in the graphs
+        ggml_context_ptr lru_ctx;
+        ggml_backend_buffer_ptr lru_buf;
     };
 
     struct layer {
@@ -2670,6 +2673,23 @@ struct llama_moe_cache::impl {
             layers[il].ig = ib;
         }
         reset_layers(groups[ib], groups[ib].layers);
+        if (sg.dev) {
+            // the device LRU of the borrowed group, in a buffer of its own, the misses within the graph read it
+            ggml_init_params params = {
+                /*.mem_size   =*/ ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            groups[ib].lru_ctx.reset(ggml_init(params));
+            GGML_ASSERT(groups[ib].lru_ctx != nullptr);
+            groups[ib].lru_dev = ggml_new_tensor_1d(groups[ib].lru_ctx.get(), GGML_TYPE_I32,
+                4*groups[ib].n_slots + 2*moe_cache_lru::n_class + 1 + 1 + 2*max_single*n_expert_used + 2 + 2*max_single*n_expert_used);
+            ggml_format_name(groups[ib].lru_dev, "moe_cache.%zu.lru", ib);
+            groups[ib].lru_buf = llama_memory_bufs::alloc_buf(groups[ib].lru_ctx.get(), devices[id].buft, false, "MoE cache borrowed lru");
+            ggml_backend_buffer_clear(groups[ib].lru_buf.get(), 0);
+        }
+        // the device reads an empty LRU and the empty slot maps of the moved layers
+        sg.maps_dirty = true;
         devices[id].borrow.ig     = ib;
         devices[id].borrow.ig_src = igs;
         return true;
@@ -2692,6 +2712,11 @@ struct llama_moe_cache::impl {
         std::sort(gs.layers.begin(), gs.layers.end());
         LLAMA_LOG_INFO("%s: %s: moved %zu layers back to the MoE cache\n", __func__, ggml_backend_buft_name(devices[id].buft), gb.layers.size());
         gb.layers.clear();
+        // the device must read the slot maps of the layers back in the source group again
+        sg.maps_dirty = true;
+        gb.lru_dev = nullptr;
+        gb.lru_buf.reset();
+        gb.lru_ctx.reset();
         b = borrowed{};
         // the borrowed groups are the last ones, and the other groups never become empty
         while (groups.back().layers.empty()) {
@@ -2797,6 +2822,23 @@ struct llama_moe_cache::impl {
             }
             set_unit_input_scales(g);
             reset_group(g);
+
+            // the misses within the graph read the banks of this graph and the LRU of the group
+            if (sg.api != nullptr && sg.dev) {
+                ggml_backend_t backend = devices[g.id].backend;
+                for (int32_t il : g.layers) {
+                    ggml_moe_cpu_layer & p = sg.params[il];
+                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                        p.bank[ip] = (char *) (sg.api->addr != nullptr ? sg.api->addr(backend, g.banks[ip]) : g.banks[ip]->data);
+                    }
+                    p.lru       = (int32_t *) (sg.api->addr != nullptr ? sg.api->addr(backend, g.lru_dev) : g.lru_dev->data);
+                    p.n_slots   = g.n_slots;
+                    p.zero_slot = g.n_slots;
+                }
+                // the group is empty again, the device must read its empty LRU and slot maps
+                sg.maps_dirty = true;
+                upload_dev();
+            }
 
             b.buf      = first->buffer;
             b.data     = first->data;
