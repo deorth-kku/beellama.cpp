@@ -3217,6 +3217,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // QSA: the additive mask [n_kv, chunk.n] of the top blocks and the tail for the token chunk ic of inp_kpool
+        // with fused_kv_idxs: the list of these cells [n_sel, chunk.n], a cell out of range is a dead slot
         ggml_tensor * build_qsa_sel(
           llm_graph_input_kpool * inp_kpool,
                   const qsa_idx & idx,
