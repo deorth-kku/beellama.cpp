@@ -51,6 +51,10 @@ struct llama_cparams {
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
+    bool fused_kv_idxs;      // sparse attention: flash attention reads the selected cells, no selection mask (build_flash_attn_ext_kv_idxs)
+    bool auto_fkvi;
+    bool fused_indexer_top_k; // sparse attention: the indexer returns the top-k picks, no score tensor (build_lightning_indexer_top_k)
+    bool auto_fitk;
     bool no_perf;
     bool op_offload;
     bool kv_unified;
