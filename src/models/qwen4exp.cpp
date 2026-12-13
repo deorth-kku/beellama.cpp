@@ -883,6 +883,9 @@ public:
     std::vector<ggml_tensor *> chunks_pool_mask;
     std::vector<ggml_tensor *> chunks_tail_idxs;
 
+    // the indexer weights of each token chunk: one tensor for all QSA layers, see build_inp_kpool
+    std::vector<ggml_tensor *> chunks_weights;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     const uint32_t top_k;
@@ -930,9 +933,14 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_build_forward_expand(gf, inp->pool_mask);
         ggml_build_forward_expand(gf, inp->tail_idxs);
 
+        // the lightning indexer scores with every head weight set to 1/sqrt(head_dim), the reference scale
+        ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.indexer_n_head, n_tokens),
+                1.0f/sqrtf((float) hparams.indexer_head_size));
+
         for (const auto & chunk : chunks) {
             inp->chunks_pool_mask.push_back(build_chunk_view(inp->pool_mask, 1, chunk));
             inp->chunks_tail_idxs.push_back(build_chunk_view(inp->tail_idxs, 1, chunk));
+            inp->chunks_weights.push_back(build_chunk_view(weights, 1, chunk));
         }
     }
     // the top blocks plus the tail
@@ -1159,8 +1167,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
 
     const int64_t n_tokens = chunk.n;
-    const int64_t idx_dim  = hparams.indexer_head_size;
-    const int64_t n_idx_h  = hparams.indexer_n_head;
     const int64_t kpool    = inp_kpool->kpool;
     const int64_t n_pool   = inp_kpool->pool_cells->ne[0];
 
@@ -1168,10 +1174,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * pooled    = idx.pooled;
     ggml_tensor * pool_mask = inp_kpool->chunks_pool_mask[ic];
     ggml_tensor * tail_idxs = inp_kpool->chunks_tail_idxs[ic];
-
-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
-    // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    ggml_tensor * weights   = inp_kpool->chunks_weights[ic];
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
