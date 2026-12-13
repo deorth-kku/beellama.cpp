@@ -1114,12 +1114,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // the selection replaces the kq_mask: split it into the streams of the K view
         // it is a mask over the cells, or a list of cells with fused_kv_idxs
         const int64_t n_stream = k->ne[3];
-        GGML_ASSERT((cparams.fused_kv_idxs || sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
+        // the prefix bypass returns a dense mask over all cells, not a cell list
+        const bool use_idxs = cparams.fused_kv_idxs && inp_kpool->prefix_mask == nullptr;
+        GGML_ASSERT((use_idxs || sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        ggml_tensor * sel_mask = cparams.fused_kv_idxs ? nullptr : sel;
-        ggml_tensor * sel_idxs = cparams.fused_kv_idxs ? sel : nullptr;
+        ggml_tensor * sel_mask = use_idxs ? nullptr : sel;
+        ggml_tensor * sel_idxs = use_idxs ? sel : nullptr;
 
         return build_attn_mha(build_chunk_view(q_cur, 2, chunk), k, v, sel_mask, nullptr, sel_idxs, nullptr, nullptr, nullptr, nullptr, inp_kpool->n_sel, kq_scale, il);
     });
