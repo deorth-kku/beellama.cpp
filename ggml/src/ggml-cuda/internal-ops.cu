@@ -541,6 +541,9 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
         cache_stream_wait(as, ctx.stream(), as.streams[i]);
     }
+    for (const cache_fill_entry & entry : as.fills) {
+        as.free_events.push_back(entry.done);
+    }
     as.fills.clear();
 }
 
@@ -554,8 +557,8 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     GGML_ASSERT(host != nullptr);
 
     // a copy to the rows of an open copy runs after it
-    for (const ggml_tensor * open : as.fills) {
-        if (cache_overlap(open->src[1], rows)) {
+    for (const cache_fill_entry & open : as.fills) {
+        if (cache_overlap(open.node->src[1], rows)) {
             cache_join_fills(ctx);
             break;
         }
@@ -563,12 +566,21 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
 
     cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
     cache_stream_wait(as, side, ctx.stream());
-    as.fills.push_back(dst);
+
+    cudaEvent_t done;
+    if (as.free_events.empty()) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+    } else {
+        done = as.free_events.back();
+        as.free_events.pop_back();
+    }
+    as.fills.push_back({ dst, done });
 
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+    CUDA_CHECK(cudaEventRecord(done, side));
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -610,18 +622,67 @@ static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_ten
     }
     for (int j = 0; j < GGML_MAX_SRC; ++j) {
         for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
-            if (std::find(as.fills.begin(), as.fills.end(), src) != as.fills.end()) {
+            if (std::find_if(as.fills.begin(), as.fills.end(),
+                    [src](const cache_fill_entry & entry) { return entry.node == src; }) != as.fills.end()) {
                 return true;
             }
         }
     }
     return false;
 }
+
+// the base of the list of a copy: a node that reads it takes the rows the copies selected, it follows them on the list
+static const ggml_tensor * cache_fill_list(const ggml_tensor * fill) {
+    const ggml_tensor * list = fill;
+    while (list->view_src != nullptr) {
+        list = list->view_src;
+    }
+    return list;
+}
+
+// the main stream waits for the open copies that write the rows this node reads, one event per copy, and those
+// copies leave the open list: a node that reads all the rows of a tensor it did not select waits for the copy that
+// fills it, a node that reads the list of a copy takes the rows the copy selected and needs no wait here
+static void cache_join_dest(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    if (cache_is_fill(node)) {
+        return;
+    }
+    for (size_t i = 0; i < as.fills.size(); ) {
+        const ggml_tensor * rows = as.fills[i].node->src[1];
+        bool reads      = false;
+        bool reads_list = false;
+        const ggml_tensor * list = cache_fill_list(as.fills[i].node);
+        for (int j = 0; j < GGML_MAX_SRC && !(reads && reads_list); ++j) {
+            for (const ggml_tensor * src = node->src[j]; src != nullptr; src = ggml_cuda_is_view_or_noop(src) ? src->src[0] : nullptr) {
+                reads      = reads      || cache_overlap(src, rows);
+                reads_list = reads_list || src == list;
+            }
+        }
+        if (reads_list) {
+            ++i;
+            continue;
+        }
+        if (reads) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.fills[i].done, 0));
+            as.free_events.push_back(as.fills[i].done);
+            as.fills.erase(as.fills.begin() + i);
+        } else {
+            ++i;
+        }
+    }
+}
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
+    }
+    for (cudaEvent_t event : free_events) {
+        CUDA_CHECK(cudaEventDestroy(event));
+    }
+    for (const cache_fill_entry & entry : fills) {
+        CUDA_CHECK(cudaEventDestroy(entry.done));
     }
     for (cudaStream_t stream : streams) {
         if (stream != nullptr) {
@@ -658,11 +719,22 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
     // a node that takes the result of an open copy, or writes to the list that an open copy reads
     join = node == nullptr || cache_reads_fill(as, node);
     for (size_t i = 0; i < as.fills.size() && !join && !cache_is_fill(node); ++i) {
-        join = cache_overlap(node, as.fills[i]);
+        join = cache_overlap(node, as.fills[i].node);
     }
     if (join && !as.fills.empty()) {
         cache_join_fills(ctx);
+    } else if (!join) {
+        // a node that reads the rows an open copy writes to waits for that copy alone
+        cache_join_dest(ctx, node);
     }
+#else
+    GGML_UNUSED_VARS(ctx, node);
+#endif
+}
+
+void ggml_cuda_internal_async_join_dest(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    cache_join_dest(ctx, node);
 #else
     GGML_UNUSED_VARS(ctx, node);
 #endif

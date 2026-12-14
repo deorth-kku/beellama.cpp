@@ -11,13 +11,20 @@ size_t ggml_cuda_internal_op_get_alloc_size(int device, const ggml_tensor * op);
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// an open copy and the event that fires when its rows are in place
+struct cache_fill_entry {
+    const ggml_tensor * node;
+    cudaEvent_t         done;
+};
+
 // internal ops that run on side streams next to the nodes after them, per backend context
 struct ggml_cuda_internal_async {
     cudaStream_t streams[4] = {};
     cudaEvent_t  event      = nullptr;
 
-    std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
+    std::vector<cache_fill_entry> fills; // copies that did not join yet, in turn on the first streams
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the last stream
+    std::vector<cudaEvent_t> free_events;   // events that no open copy uses any more
 
     ~ggml_cuda_internal_async();
 };
@@ -27,6 +34,9 @@ bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx);
 
 // before a node is computed: its stream waits for the side ops that the node depends on, for all of them if node is NULL
 void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+
+// before a node is computed: its stream waits for the open copies that write the rows it reads, one event per copy
+void ggml_cuda_internal_async_join_dest(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 
 // true if the node reads the result of a side op that did not join yet
 bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * node);

@@ -3466,6 +3466,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
+                    // a fused node that reads the rows of an open copy waits for that copy before the fused kernel runs
+                    ggml_cuda_internal_async_join_dest(*cuda_ctx, cgraph->nodes[j]);
                 }
 
                 if (nodes_to_skip != 0) {
