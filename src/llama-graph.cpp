@@ -2669,6 +2669,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
+    // prefill prefetch (see llama-prefetch.h): while this layer computes, the host experts of the next layer
+    // copy into the staging buffers on a side stream; this layer reads the mirrors the fill of the layer
+    // before it wrote, so the host experts of layer il leave the graph and the scheduler does not upload them
+    if (prefetch_active && cache.slots == nullptr && il >= 0 && il + 1 < n_layer) {
+        const llama_expert_prefetch::layer & next = prefetch->layers[il + 1];
+        for (size_t i = 0; i < next.hosts.size(); ++i) {
+            ggml_tensor * list   = next.lists[i];
+            ggml_tensor * mirror = next.mirrors[i];
+            ggml_tensor * node   = ggml_custom_inplace(ctx0, list, &mirror, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+            const int64_t addr = (intptr_t) next.hosts[i]->data;
+            memcpy(&node->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+            node->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
+            ggml_backend_sched_set_tensor_backend(sched, node, prefetch->backend);
+            ggml_build_forward_expand(gf, node);
+            cb(node, "ffn_moe_prefetch", il);
+        }
+    }
+    if (prefetch_active && cache.slots == nullptr && prefetch->layers[il].prefilled) {
+        auto swap = [&](ggml_tensor * & w) {
+            if (const auto it = prefetch->map.find(w); it != prefetch->map.end()) {
+                w = it->second;
+            }
+        };
+        swap(up_exps);
+        swap(gate_exps);
+        swap(down_exps);
+        swap(gate_up_exps);
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
