@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-prefetch.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -27,6 +28,9 @@
 #include <sstream>
 #include <string>
 #include <unordered_set>
+
+// ubatches above this size bypass the MoE cache (max_batch in llama-moe-cache.cpp), the prefetch takes their host uploads
+static constexpr int64_t LLM_MOE_PREFETCH_MIN_TOKENS = 33;
 
 // dedup helpers
 
@@ -1840,6 +1844,12 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    prefetch         (params.prefetch),
+    prefetch_active  (params.prefetch != nullptr &&
+                      ubatch.n_tokens > LLM_MOE_PREFETCH_MIN_TOKENS &&
+                      params.cparams.cb_eval == nullptr &&
+                      ggml_backend_sched_get_n_copies(params.sched) == 1 &&
+                      (params.loras == nullptr || params.loras->empty())),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),

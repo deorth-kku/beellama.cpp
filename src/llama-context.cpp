@@ -15,6 +15,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -173,6 +174,226 @@ static const llm_fused_op_probe llm_fused_op_lightning_indexer_top_k_probe = {
     /*.name             =*/ "fused lightning indexer top-k",
     /*.n_tokens_per_seq =*/ 1,
 };
+
+//
+// llama_expert_prefetch
+//
+
+namespace {
+
+// the host expert tensors of a layer, by role: gate_up, gate, up, down
+std::array<ggml_tensor *, 4> prefetch_role_tensors(const llama_layer & layer) {
+    return { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps };
+}
+
+} // namespace
+
+std::unique_ptr<llama_expert_prefetch> llama_expert_prefetch_init(
+        llama_model & model,
+        const std::vector<ggml_backend_t> & backends,
+        const llama_cparams & cparams,
+        const llama_adapter_loras * loras) {
+    GGML_UNUSED(cparams);
+
+    if (model.no_alloc()) {
+        return nullptr;
+    }
+    if (const char * env = getenv("LLAMA_PREFILL_PREFETCH"); env != nullptr && strcmp(env, "0") == 0) {
+        return nullptr;
+    }
+
+    const int n_layer = (int) model.layers.size();
+
+    // the host expert tensors of each layer, the ones the fills copy and the matmuls read from the host
+    std::vector<std::array<ggml_tensor *, 4>> hosts(n_layer);
+    for (auto & h : hosts) {
+        h.fill(nullptr);
+    }
+    std::vector<char> moe(n_layer, 0); // the layers with experts of any kind, the fills of a layer issue at the MoE layer before it
+    size_t max_bytes = 0;
+    int    tpl       = -1; // the layer with the most host experts, its shapes define the mirrors
+    for (int il = 0; il < n_layer; ++il) {
+        const std::array<ggml_tensor *, 4> w = prefetch_role_tensors(model.layers[il]);
+        moe[il] = w[0] != nullptr || w[1] != nullptr || w[2] != nullptr || w[3] != nullptr;
+        for (int r = 0; r < 4; ++r) {
+            ggml_tensor * t = w[r];
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer)) {
+                continue;
+            }
+            // a folded weight reads a transformed input, the mirror would break the fold
+            if (model.hdmd.rot.count(t) > 0) {
+                continue;
+            }
+            // a LoRA delta is applied by the weight tensor, the mirror would skip it
+            bool has_lora = false;
+            if (loras != nullptr) {
+                for (const auto & lora : *loras) {
+                    has_lora = has_lora || lora.first->get_weight(t) != nullptr;
+                }
+            }
+            if (has_lora) {
+                continue;
+            }
+            hosts[il][r] = t;
+        }
+        size_t bytes = 0;
+        for (int r = 0; r < 4; ++r) {
+            if (hosts[il][r] != nullptr) {
+                bytes += ggml_nbytes(hosts[il][r]);
+            }
+        }
+        if (bytes > max_bytes) {
+            max_bytes = bytes;
+            tpl       = il;
+        }
+    }
+    if (tpl < 0 || max_bytes == 0) {
+        return nullptr; // the model has no host experts
+    }
+
+    // the device that supports the fill op and reads the host experts at their host address, it must be the only one
+    ggml_backend_t backend = nullptr;
+    int n_support          = 0;
+    {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 4*ggml_tensor_overhead() + ggml_graph_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return nullptr;
+        }
+        ggml_tensor * fills = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, 2);
+        ggml_tensor * rows  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 2);
+        ggml_tensor * node  = ggml_custom_inplace(ctx.get(), fills, &rows, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        // the first host tensor of the template, its address must be readable by the device
+        ggml_tensor * probe_w = nullptr;
+        for (int r = 0; r < 4; ++r) {
+            if (hosts[tpl][r] != nullptr) {
+                probe_w = hosts[tpl][r];
+                break;
+            }
+        }
+        const int64_t addr  = (intptr_t) probe_w->data;
+        memcpy(&node->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        node->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
+        for (ggml_backend_t b : backends) {
+            if (ggml_backend_supports_op(b, node)) {
+                backend    = b;
+                n_support += 1;
+            }
+        }
+    }
+    if (n_support != 1 || backend == nullptr) {
+        return nullptr; // no single device reads the host experts from the graph, v1 is single GPU
+    }
+
+    // the mirrors of the template layer, one set per slot, and the identity fill lists of each layer
+    ggml_init_params params = {
+        /*.mem_size   =*/ (size_t) (8 + 4*n_layer)*ggml_tensor_overhead() + ggml_graph_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return nullptr;
+    }
+
+    std::array<std::array<ggml_tensor *, 4>, 2> mirrors; // [slot][role]
+    for (int s = 0; s < 2; ++s) {
+        for (int r = 0; r < 4; ++r) {
+            mirrors[s][r] = hosts[tpl][r] != nullptr ? ggml_dup_tensor(ctx.get(), hosts[tpl][r]) : nullptr;
+        }
+    }
+    std::vector<std::array<ggml_tensor *, 4>> lists(n_layer);
+    for (int il = 0; il < n_layer; ++il) {
+        for (int r = 0; r < 4; ++r) {
+            if (hosts[il][r] != nullptr && hosts[tpl][r] != nullptr) {
+                lists[il][r] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, hosts[tpl][r]->ne[2], 2);
+            }
+        }
+    }
+
+    auto res = std::make_unique<llama_expert_prefetch>();
+    res->backend = backend;
+    res->ctx     = std::move(ctx);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(res->ctx.get(), backend));
+    if (!buf) {
+        return nullptr;
+    }
+    res->buf = std::move(buf);
+    ggml_backend_buffer_set_usage(res->buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // the identity lists: row i of the tensor takes row i of the host memory
+    for (int il = 0; il < n_layer; ++il) {
+        for (int r = 0; r < 4; ++r) {
+            if (lists[il][r] != nullptr) {
+                const int64_t n_expert = lists[il][r]->ne[0];
+                std::vector<int32_t> identity(2*n_expert);
+                for (int64_t i = 0; i < n_expert; ++i) {
+                    identity[i]            = (int32_t) i; // the row of the tensor
+                    identity[n_expert + i] = (int32_t) i; // the row of the host memory
+                }
+                ggml_backend_tensor_set(lists[il][r], identity.data(), 0, ggml_nbytes(lists[il][r]));
+            }
+        }
+    }
+
+    res->layers.resize(n_layer);
+    for (int il = 0; il < n_layer; ++il) {
+        for (int r = 0; r < 4; ++r) {
+            ggml_tensor * w = hosts[il][r];
+            ggml_tensor * t = hosts[tpl][r];
+            if (w == nullptr || t == nullptr || lists[il][r] == nullptr) {
+                continue;
+            }
+            // the mirror of the template must fit this layer
+            if (!ggml_are_same_shape(w, t) || w->type != t->type || w->nb[1] != t->nb[1] || w->nb[2] != t->nb[2]) {
+                continue;
+            }
+            const int s = il % 2;
+            res->layers[il].hosts.push_back(w);
+            res->layers[il].mirrors.push_back(mirrors[s][r]);
+            res->layers[il].lists.push_back(lists[il][r]);
+            res->map[w] = mirrors[s][r];
+        }
+    }
+    if (res->map.empty()) {
+        return nullptr;
+    }
+
+    // the fill of a layer issues at the MoE layer before it, the first MoE layer after a dense one has none and reads the host
+    for (int il = 1; il < n_layer; ++il) {
+        res->layers[il].prefilled = moe[il - 1] != 0;
+    }
+
+    // the precision policy and the scales are keyed by the weight tensor, the mirrors need the same entries
+    for (const auto & [w, mirror] : res->map) {
+        if (const auto it = model.prec_policy.prec_acc.find(w); it != model.prec_policy.prec_acc.end()) {
+            model.prec_policy.prec_acc[mirror] = it->second;
+        }
+        if (const auto it = model.prec_policy.prec_src1.find(w); it != model.prec_policy.prec_src1.end()) {
+            model.prec_policy.prec_src1[mirror] = it->second;
+        }
+        if (const auto it = model.w_scales.scale.find(w); it != model.w_scales.scale.end()) {
+            model.w_scales.scale[mirror] = it->second;
+        }
+        if (const auto it = model.w_scales.input_scale.find(w); it != model.w_scales.input_scale.end()) {
+            model.w_scales.input_scale[mirror] = it->second;
+        }
+    }
+
+    size_t n_layers = 0;
+    for (const auto & l : res->layers) {
+        n_layers += !l.hosts.empty();
+    }
+    LLAMA_LOG_INFO("%s: prefetching the host experts of %zu layers into %.2f MiB of device staging on %s\n",
+            __func__, n_layers, ggml_backend_buffer_get_size(res->buf.get()) / 1024.0 / 1024.0, ggml_backend_name(backend));
+
+    return res;
+}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -654,6 +875,8 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        prefetch = llama_expert_prefetch_init(const_cast<llama_model &>(model), backend_ptrs, cparams, loras.get());
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -680,6 +903,9 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+
+    // the staging buffers of the prefetch, the graphs that read them are done after synchronize()
+    prefetch.reset();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -3299,6 +3525,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.prefetch    =*/ prefetch.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,

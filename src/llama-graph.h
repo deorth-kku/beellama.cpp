@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+struct llama_expert_prefetch;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -893,6 +894,7 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_expert_prefetch  * prefetch = nullptr; // staging buffers for the prefill expert prefetch
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1000,7 +1002,8 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            prefetch == other.prefetch;
     }
 };
 
@@ -1187,6 +1190,10 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_expert_prefetch  * prefetch;
+
+    // true when the host experts of the ubatch prefetch into the staging buffers, see build_moe_ffn
+    const bool prefetch_active;
 
     const llama_hadamard * hdmd;
 
