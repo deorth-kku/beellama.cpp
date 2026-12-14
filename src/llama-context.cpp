@@ -251,7 +251,7 @@ std::unique_ptr<llama_expert_prefetch> llama_expert_prefetch_init(
         return nullptr; // the model has no host experts
     }
 
-    // the device that supports the fill op and reads the host experts at their host address, it must be the only one
+    // the device that supports the copy op and reads the host experts at their host address, it must be the only one
     ggml_backend_t backend = nullptr;
     int n_support          = 0;
     {
@@ -266,7 +266,7 @@ std::unique_ptr<llama_expert_prefetch> llama_expert_prefetch_init(
         }
         ggml_tensor * fills = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 2, 2);
         ggml_tensor * rows  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2, 2);
-        ggml_tensor * node  = ggml_custom_inplace(ctx.get(), fills, &rows, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        ggml_tensor * node  = ggml_custom_inplace(ctx.get(), fills, &rows, 1, nullptr, 1, const_cast<char *>("ggml_internal_copy"));
         // the first host tensor of the template, its address must be readable by the device
         ggml_tensor * probe_w = nullptr;
         for (int r = 0; r < 4; ++r) {
@@ -277,7 +277,6 @@ std::unique_ptr<llama_expert_prefetch> llama_expert_prefetch_init(
         }
         const int64_t addr  = (intptr_t) probe_w->data;
         memcpy(&node->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
-        node->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
         for (ggml_backend_t b : backends) {
             if (ggml_backend_supports_op(b, node)) {
                 backend    = b;

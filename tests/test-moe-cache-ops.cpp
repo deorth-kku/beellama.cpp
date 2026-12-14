@@ -1,5 +1,6 @@
 // the internal ops of the MoE expert cache on each device that has them, against a reference on the host:
-// ggml_internal_cache_assign, ggml_internal_cache_fill and ggml_internal_cache_book (see ggml-cuda/internal-ops.cu)
+// ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book and ggml_internal_copy
+// (see ggml-cuda/internal-ops.cu)
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -477,6 +478,81 @@ static test_result test_fill_dest(ggml_backend_t backend, ggml_backend_dev_t dev
     return ok ? TEST_OK : TEST_FAIL;
 }
 
+// ggml_internal_copy: the whole tensor copied from host memory with DMA, then a read of the tensor directly,
+// without taking the result: the read waits for the copy on its own, so it sees the copied data
+// ne: of the tensor
+static test_result test_copy(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, ggml_type type, std::array<int64_t, 3> ne) {
+    ggml_context_ptr ctx_ptr = make_context(16);
+    ggml_context *   ctx     = ctx_ptr.get();
+
+    const int64_t n = ne[2];
+
+    ggml_tensor * dst = ggml_new_tensor_3d(ctx, type, ne[0], ne[1], ne[2]);
+
+    // a list the copy does not read
+    ggml_tensor * fills = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n, 2);
+
+    ggml_tensor * copied = ggml_custom_inplace(ctx, fills, &dst, 1, nullptr, 1, const_cast<char *>("ggml_internal_copy"));
+    set_host(copied, nullptr);
+
+    // the read takes the rows of the tensor by their ids, not through the result
+    std::default_random_engine rng(1);
+    std::vector<int32_t> ids(n);
+    for (int64_t i = 0; i < n; i++) {
+        ids[i] = (int32_t) (rng() % n);
+    }
+    ggml_tensor * ids_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ids.size());
+    ggml_tensor * out   = ggml_get_rows(ctx, ggml_reshape_2d(ctx, dst, ggml_nelements(dst)/n, n), ids_t);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, copied);
+    ggml_build_forward_expand(gf, out);
+
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    const std::vector<uint8_t> src_data = random_rows(type, ne[0]*ne[1], n, 1);
+
+    host_memory host;
+    uint8_t * host_data = host.alloc(dev, src_data.size());
+    memcpy(host_data, src_data.data(), src_data.size());
+
+    // false if the device cannot read the memory
+    set_host(copied, host_data);
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+
+    set_tensor(dst,   random_rows(type, ne[0]*ne[1], n, 2));
+    set_tensor(ids_t, ids);
+
+    const int64_t n_per_row = ggml_nelements(dst)/n;
+    std::vector<float> ref_out(n*n_per_row);
+    const size_t       row_size = ggml_row_size(type, ne[0]*ne[1]);
+    for (int64_t i = 0; i < n; i++) {
+        const uint8_t * row = src_data.data() + ids[i]*row_size;
+        if (type == GGML_TYPE_F32) {
+            memcpy(ref_out.data() + i*n_per_row, row, row_size);
+        } else {
+            ggml_get_type_traits(type)->to_float(row, ref_out.data() + i*n_per_row, n_per_row);
+        }
+    }
+
+    bool ok = true;
+    for (int run = 0; run < 3 && ok; run++) {
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        const std::string at = "run " + std::to_string(run) + ": ";
+        ok = ok && check(err, at + "tensor", dst, src_data);
+        ok = ok && check(err, at + "rows that were read", out, ref_out);
+    }
+
+    return ok ? TEST_OK : TEST_FAIL;
+}
+
 // the ops as a model uses them, for several rounds on the same caches:
 // ggml_internal_cache_assign, ggml_internal_cache_fill of each bank with its result, ggml_internal_cache_book, then a read of the copied rows
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
@@ -717,6 +793,14 @@ static test_case fill_dest_case(ggml_type type, std::array<int64_t, 3> ne, int n
     } };
 }
 
+static test_case copy_case(ggml_type type, std::array<int64_t, 3> ne) {
+    const std::string name = std::string("copy: type=") + ggml_type_name(type) +
+        ", ne=[" + std::to_string(ne[0]) + "," + std::to_string(ne[1]) + "," + std::to_string(ne[2]) + "]";
+    return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
+        return test_copy(backend, dev, err, type, ne);
+    } };
+}
+
 static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1) {
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
@@ -738,6 +822,9 @@ int main(void) {
 
         fill_dest_case(GGML_TYPE_F32, { 10, 3, 12 }, 8),
         fill_dest_case(GGML_TYPE_Q8_0, { 32, 3, 9 }, 6),
+
+        copy_case(GGML_TYPE_F32,  { 10, 3, 12 }),
+        copy_case(GGML_TYPE_Q8_0, { 32, 3, 9 }),
 
         cache_case(16,  2, 12, 4, 1),
         cache_case(16,  2, 12, 4, 3),

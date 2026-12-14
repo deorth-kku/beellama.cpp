@@ -11,7 +11,7 @@ struct llama_model;
 struct llama_cparams;
 
 // staging buffers for the prefill expert prefetch: device mirrors of the host expert tensors,
-// filled by ggml_internal_cache_fill nodes in the graph while the previous layer computes
+// filled by ggml_internal_copy nodes in the graph while the previous layer computes
 // (see llm_graph_context::build_moe_ffn). Layer il reads the mirrors of slot il % 2, which the
 // fill of layer il wrote and the fills of the layers il + 2, il + 4, ... write again in turn.
 struct llama_expert_prefetch {

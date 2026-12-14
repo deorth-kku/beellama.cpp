@@ -2677,10 +2677,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         for (size_t i = 0; i < next.hosts.size(); ++i) {
             ggml_tensor * list   = next.lists[i];
             ggml_tensor * mirror = next.mirrors[i];
-            ggml_tensor * node   = ggml_custom_inplace(ctx0, list, &mirror, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+            ggml_tensor * node   = ggml_custom_inplace(ctx0, list, &mirror, 1, nullptr, 1, const_cast<char *>("ggml_internal_copy"));
             const int64_t addr = (intptr_t) next.hosts[i]->data;
             memcpy(&node->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
-            node->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
             ggml_backend_sched_set_tensor_backend(sched, node, prefetch->backend);
             ggml_build_forward_expand(gf, node);
             cb(node, "ffn_moe_prefetch", il);

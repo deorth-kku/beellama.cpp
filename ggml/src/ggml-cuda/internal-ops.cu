@@ -478,17 +478,18 @@ static __global__ void cache_fill(
     }
 }
 
-// ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
-// args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
-//       rows  any type, the rows are the slices of dimension dim
-// params: address of the host memory (int64), dim
-// the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
-static const char * ggml_cuda_internal_cache_fill_host(const ggml_tensor * op) {
+// the address of the host memory of an internal op, in op_params
+static const char * ggml_cuda_internal_host_addr(const ggml_tensor * op) {
     int64_t addr;
     memcpy(&addr, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(addr));
     return (const char *) (intptr_t) addr;
 }
 
+// ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
+// args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
+//       rows  any type, the rows are the slices of dimension dim
+// params: address of the host memory (int64), dim
+// the result is fills, in place: a node that reads the copied rows takes their rows from the result, so that it follows the copy
 static bool ggml_cuda_internal_cache_fill_supported(int device, const ggml_tensor * op) {
     GGML_UNUSED(device);
 
@@ -502,7 +503,7 @@ static bool ggml_cuda_internal_cache_fill_supported(int device, const ggml_tenso
     }
 
     // the device must be able to read the host memory at its host address, a graph that is only measured has none
-    const char * host = ggml_cuda_internal_cache_fill_host(op);
+    const char * host = ggml_cuda_internal_host_addr(op);
     if (host == nullptr) {
         return true;
     }
@@ -549,12 +550,9 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
 
 // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
-static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+// the caller copies and records the event on the returned stream
+static cudaStream_t cache_fill_open(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * rows, cudaEvent_t & done) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
-    const ggml_tensor * rows = dst->src[1];
-    const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
-    const char        * host = ggml_cuda_internal_cache_fill_host(dst);
-    GGML_ASSERT(host != nullptr);
 
     // a copy to the rows of an open copy runs after it
     for (const cache_fill_entry & open : as.fills) {
@@ -567,7 +565,6 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
     cache_stream_wait(as, side, ctx.stream());
 
-    cudaEvent_t done;
     if (as.free_events.empty()) {
         CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
     } else {
@@ -576,10 +573,60 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     }
     as.fills.push_back({ dst, done });
 
+    return side;
+}
+
+static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[1];
+    const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    const char        * host = ggml_cuda_internal_host_addr(dst);
+    GGML_ASSERT(host != nullptr);
+
+    cudaEvent_t  done;
+    cudaStream_t side = cache_fill_open(ctx, dst, rows, done);
+
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+    CUDA_CHECK(cudaEventRecord(done, side));
+}
+
+// ggml_internal_copy: copy the whole src[1] from host memory to the device with DMA
+// args: the list of ggml_internal_cache_fill, the copy does not read it
+// params: address of the host memory (int64)
+// a whole-tensor copy needs no rows decided at run time, so it uses the DMA engine, which reaches the full
+// bus bandwidth, while the fill kernel reads the host memory with its loads
+static bool ggml_cuda_internal_copy_supported(int device, const ggml_tensor * op) {
+    GGML_UNUSED(device);
+
+    const ggml_tensor * rows = op->src[1];
+    if (rows == nullptr || !ggml_is_contiguous(rows)) {
+        return false;
+    }
+
+    // the device must be able to read the host memory at its host address, a graph that is only measured has none
+    const char * host = ggml_cuda_internal_host_addr(op);
+    if (host == nullptr) {
+        return true;
+    }
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeHost && attr.devicePointer == host;
+}
+
+static void ggml_cuda_internal_copy(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[1];
+    const char        * host = ggml_cuda_internal_host_addr(dst);
+    GGML_ASSERT(host != nullptr);
+
+    cudaEvent_t  done;
+    cudaStream_t side = cache_fill_open(ctx, dst, rows, done);
+
+    CUDA_CHECK(cudaMemcpyAsync(rows->data, host, ggml_nbytes(rows), cudaMemcpyHostToDevice, side));
     CUDA_CHECK(cudaEventRecord(done, side));
 }
 
@@ -611,7 +658,7 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
 
 static bool cache_is_fill(const ggml_tensor * node) {
     const char * id = ggml_internal_op_id(node);
-    return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
+    return id != nullptr && (strcmp(id, "ggml_internal_cache_fill") == 0 || strcmp(id, "ggml_internal_copy") == 0);
 }
 
 // true if the node takes the result of an open copy, also through views
@@ -764,6 +811,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign",            ggml_cuda_internal_cache_assign_supported,            ggml_cuda_internal_cache_assign,           nullptr },
     { "ggml_internal_cache_book",              ggml_cuda_internal_cache_book_supported,              ggml_cuda_internal_cache_book,             nullptr },
     { "ggml_internal_cache_fill",              ggml_cuda_internal_cache_fill_supported,              ggml_cuda_internal_cache_fill,             nullptr },
+    { "ggml_internal_copy",                    ggml_cuda_internal_copy_supported,                    ggml_cuda_internal_copy,                   nullptr },
 #endif
 };
 
