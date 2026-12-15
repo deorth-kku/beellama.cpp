@@ -2300,7 +2300,6 @@ static int test_chunk(const std::string & arch_filter, const size_t seed, const 
         LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
     }
 
-    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
     return n_tests > 0 && n_failed == 0 ? 0 : 1;
 }
 
