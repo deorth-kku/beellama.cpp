@@ -1882,7 +1882,7 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
-    const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+    const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO_MLOCK;
     const auto & tensor_split = params.tensor_split;
 
     // Place each set of weights once. Extra KV slots reuse the original layer and device.
