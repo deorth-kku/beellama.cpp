@@ -2723,14 +2723,16 @@ struct llama_moe_cache::impl {
         }
     }
 
-    // once per context, before any graph is computed: the context does not create its scheduler again (see llama_context::sched_new)
+    // before any graph is computed, once per device: a released scheduler (see llama_context::sched_release) does not undo the layer moves, the banks are rebuilt by build_borrow
     void borrow(ggml_backend_t backend, size_t size) {
         const auto it = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
         if (it == devices.end()) {
             return;
         }
         const int32_t id = (int32_t) (it - devices.begin());
-        GGML_ASSERT(devices[id].borrow.ig < 0);
+        if (devices[id].borrow.ig >= 0) {
+            return;
+        }
         borrow_create(id, size);
     }
 

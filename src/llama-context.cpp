@@ -974,6 +974,11 @@ void llama_context::sched_release() {
     gf_res_reserve.reset();
     sched.reset();
 
+    // the compute buffer held the MoE cache banks, they are rebuilt by the next graphs
+    if (moe_cache) {
+        moe_cache->borrow_invalidate();
+    }
+
     sched_need_reserve = true;
 
     LLAMA_LOG_INFO("%s: released %.2f MiB of compute buffers\n",
