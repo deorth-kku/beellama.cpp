@@ -121,7 +121,9 @@ public:
                        bool   is_indexer = false,
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // allocate K/V tensors in zero-copy host-mapped device memory (per-layer buffers) when supported
+                       bool   offload_mapped = false);
 
     ~llama_kv_cache() = default;
 

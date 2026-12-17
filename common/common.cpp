@@ -2365,6 +2365,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
     cparams.offload_kqv       = !params.no_kv_offload;
+    cparams.kv_offload_sparse = params.kv_offload_sparse;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
@@ -2373,6 +2374,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k   = params.cache_type_k;
     cparams.type_v   = params.cache_type_v;
     cparams.type_act = params.act_type;
+    cparams.type_idx = params.cache_type_idx;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
