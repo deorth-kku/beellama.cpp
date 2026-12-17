@@ -455,6 +455,7 @@ void add_perf_cases_other    (test_cases_t & test_cases);
 
 // FA vec (Q,NE) forced-config slice on Metal, in attention.cpp
 bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter, const char * params_filter, const char * test_file_path);
+bool run_cuda_mapped_fa(ggml_backend_t backend, ggml_backend_t backend_cpu, const char * op_names_filter, const char * params_filter, const char * test_file_path);
 
 void init_set_rows_row_ids(ggml_tensor * t, int num_rows);
 
