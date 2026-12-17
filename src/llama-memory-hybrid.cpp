@@ -32,7 +32,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                const char * attn_mmap_dir,
-    const layer_filter_cb & filter_attn_mmap) :
+    const layer_filter_cb & filter_attn_mmap,
+                     bool   offload_attn_mapped) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -56,7 +57,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         "",
         false,
         attn_mmap_dir,
-        filter_attn_mmap
+        filter_attn_mmap,
+        offload_attn_mapped
     )),
     mem_recr(new llama_memory_recurrent(
         model,

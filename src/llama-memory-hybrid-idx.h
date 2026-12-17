@@ -42,8 +42,11 @@ public:
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
                             /* K/V of the sparse attention layers in a mapped file in this dir */
-               const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+                       const char * attn_mmap_dir = nullptr,
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+                            /* indexer keys use their own type; main sparse KV stays in mapped host memory */
+                ggml_type   type_idx = GGML_TYPE_COUNT,
+                     bool   offload_attn_mapped = false);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
