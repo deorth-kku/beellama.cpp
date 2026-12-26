@@ -134,6 +134,9 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // keep projector weights in pinned host memory, compute stays on the device (default: false)
+    bool host_weights;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -145,6 +148,12 @@ MTMD_API struct mtmd_context_params mtmd_context_params_default(void);
 MTMD_API mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
                                             const struct llama_model * text_model,
                                             const struct mtmd_context_params ctx_params);
+
+// initialize the mtmd context from a retained host context, re-resolving definitions from the source
+// the source context must be host-resident; return nullptr on failure
+MTMD_API mtmd_context * mtmd_init_from_ctx(const struct mtmd_context * src,
+                                           const struct llama_model * text_model,
+                                           const struct mtmd_context_params ctx_params);
 
 MTMD_API void mtmd_free(mtmd_context * ctx);
 
@@ -389,6 +398,15 @@ MTMD_API int32_t mtmd_batch_encode(mtmd_batch * batch);
 
 // get the output on the host, valid until the batch is modified or freed
 MTMD_API float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * chunk);
+
+// Re-point an already-encoded batch at a different context of the same mmproj
+// model. mtmd_batch_encode() leaves its result in host memory owned by the
+// batch, so the context that produced it is only needed for the embedding
+// width afterwards; re-pointing lets that context be freed while the batch
+// stays usable. Intended for handing GPU memory back between an encode and
+// the decode that consumes it - see llama_sched_release().
+// Both contexts must come from the same mmproj file.
+MTMD_API void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx);
 
 // append n_tokens encoded rows starting at offset in chunk, including their positions
 // pos is the start of the whole chunk, even when offset > 0

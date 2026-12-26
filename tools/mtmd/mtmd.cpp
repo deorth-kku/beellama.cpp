@@ -620,8 +620,19 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* host_weights      */ false,
     };
     return params;
+}
+
+// CUDA_Host_W buffer type of the device, nullptr when the backend has none
+static ggml_backend_buffer_type_t mtmd_host_weights_buft(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    typedef ggml_backend_buffer_type_t (*host_weights_buft_fn)(void);
+    auto get_host_weights_buft = reg
+        ? (host_weights_buft_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_host_weights_buffer_type")
+        : nullptr;
+    return get_host_weights_buft ? get_host_weights_buft() : nullptr;
 }
 
 // chatterbox multilingual has a perceiver in its conditioning encoder (speaker encoding context)
@@ -863,6 +874,7 @@ struct mtmd_context {
 
     bool print_timings;
     int n_threads;
+    std::string mmproj_fname;
     std::string media_marker;
     const int n_embd_text = -1; // -1 means llm context not provided, skip checking this
     const llama_vocab * vocab = nullptr; // can be nullptr if text_model is not provided
@@ -911,15 +923,57 @@ struct mtmd_context {
     mtmd_context(const char * mmproj_fname,
                    const llama_model * text_model,
                    const mtmd_context_params & ctx_params,
-                   bool no_alloc = false) :
+                   bool no_alloc = false,
+                   bool host_weights_strict = false) :
         print_timings   (ctx_params.print_timings),
         n_threads       (ctx_params.n_threads),
+        mmproj_fname    (mmproj_fname),
         media_marker    (ctx_params.media_marker),
         n_embd_text     (text_model ? llama_model_n_embd_inp(text_model) : -1),
         vocab           (text_model ? llama_model_get_vocab(text_model) : nullptr),
         text_model      (text_model),
         batch_max_tokens(ctx_params.batch_max_tokens)
     {
+        init_common(text_model, ctx_params);
+
+        mtmd_model_params           model_params;
+        ggml_backend_buffer_type_t  buft   = nullptr;
+        ggml_backend_dev_t          device = select_load_devices(ctx_params, no_alloc, host_weights_strict, model_params, buft);
+        models = mtmd_model_load(mmproj_fname, model_params, buft);
+
+        init_subcontexts(device, ctx_params, no_alloc, mmproj_fname);
+    }
+
+    mtmd_context(const mtmd_context * src,
+                   const llama_model * text_model,
+                   const mtmd_context_params & ctx_params,
+                   bool no_alloc = false,
+                   bool host_weights_strict = false) :
+        print_timings   (ctx_params.print_timings),
+        n_threads       (ctx_params.n_threads),
+        mmproj_fname    (src->mmproj_fname),
+        media_marker    (ctx_params.media_marker),
+        n_embd_text     (text_model ? llama_model_n_embd_inp(text_model) : -1),
+        vocab           (text_model ? llama_model_get_vocab(text_model) : nullptr),
+        text_model      (text_model),
+        batch_max_tokens(ctx_params.batch_max_tokens)
+    {
+        init_common(text_model, ctx_params);
+
+        mtmd_model_params           model_params;
+        ggml_backend_buffer_type_t  buft   = nullptr;
+        ggml_backend_dev_t          device = select_load_devices(ctx_params, no_alloc, host_weights_strict, model_params, buft);
+        // build each model from the retained host model, re-resolving definitions from the source
+        const auto & sp = src->models;
+        models.v     = sp.v     ? mtmd_model_from_src(sp.v.get(),     mmproj_fname.c_str(), model_params, buft) : nullptr;
+        models.a     = sp.a     ? mtmd_model_from_src(sp.a.get(),     mmproj_fname.c_str(), model_params, buft) : nullptr;
+        models.gen_a = sp.gen_a ? mtmd_model_from_src(sp.gen_a.get(), mmproj_fname.c_str(), model_params, buft) : nullptr;
+
+        init_subcontexts(device, ctx_params, no_alloc, mmproj_fname.c_str());
+    }
+
+    // shared prologue: validate the params and derive the position type
+    void init_common(const llama_model * text_model, const mtmd_context_params & ctx_params) {
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
         }
@@ -947,20 +1001,44 @@ struct mtmd_context {
             }
         }
 
-        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+    }
 
+    mtmd_model_params make_model_params(const mtmd_context_params & ctx_params, bool no_alloc, bool host_weights_strict) const {
         mtmd_model_params model_params;
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
+        model_params.host_weights_strict        = host_weights_strict;
+        return model_params;
+    }
 
-        ggml_backend_buffer_type_t buft = device
+    // shared prologue: select the compute device and the buffers the models load into
+    ggml_backend_dev_t select_load_devices(const mtmd_context_params & ctx_params, bool no_alloc, bool host_weights_strict,
+            mtmd_model_params & model_params, ggml_backend_buffer_type_t & buft) const {
+        ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
-        models = mtmd_model_load(mmproj_fname, model_params, buft);
+        model_params = make_model_params(ctx_params, no_alloc, host_weights_strict);
+        if (ctx_params.host_weights) {
+            // weights are pinned on the GPU device even when compute stays on the CPU,
+            // so a transient GPU context can share the persistent buffer without a copy
+            ggml_backend_dev_t weights_dev = mtmd_select_device(true, ctx_params.device);
+            if (weights_dev) {
+                model_params.host_weights_buft = mtmd_host_weights_buft(weights_dev);
+                if (!model_params.host_weights_buft) {
+                    LOG_WRN("%s: --mmproj-host-weights set, but device \"%s\" has no host weights buffer type\n",
+                            __func__, ggml_backend_dev_name(weights_dev));
+                }
+            }
+        }
+        return device;
+    }
 
+    // shared epilogue: create the subcontexts, validate the embedding dims and init the preprocessors
+    void init_subcontexts(ggml_backend_dev_t device, const mtmd_context_params & ctx_params, bool no_alloc, const char * fname) {
         // soprano and pocket-tts without voice cloning have no encoder
         if (!models.v && !models.a && !models.gen_a) {
             throw std::runtime_error(mtmd_format("Failed to load mmproj model from %s\n", mmproj_fname));
@@ -992,18 +1070,18 @@ struct mtmd_context {
             ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
-            yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams));
+            yue2_nar.reset(mtmd_yue2_nar_load(fname, device, models.gen_a->hparams));
             yue2_flash_attn = ctx_params.flash_attn_type;
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_VOXCPM2_GEN && !no_alloc) {
-            voxcpm2_res.reset(mtmd_voxcpm2_res_load(mmproj_fname, device, models.gen_a->hparams));
+            voxcpm2_res.reset(mtmd_voxcpm2_res_load(fname, device, models.gen_a->hparams));
             voxcpm2_flash_attn = ctx_params.flash_attn_type;
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_TINY_VOCA && !no_alloc) {
             using g = mtmd_graph_tiny_voca;
             const auto & hp = models.gen_a->hparams;
-            tiny_voca_prosody .reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.prosody.",  g::n_prosody_layer));
-            tiny_voca_acoustic.reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.acoustic.", g::n_acoustic_layer));
+            tiny_voca_prosody .reset(mtmd_tiny_voca_stack_load(fname, device, hp, "a.gen.prosody.",  g::n_prosody_layer));
+            tiny_voca_acoustic.reset(mtmd_tiny_voca_stack_load(fname, device, hp, "a.gen.acoustic.", g::n_acoustic_layer));
             tiny_voca_flash_attn = ctx_params.flash_attn_type;
         }
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
@@ -1709,8 +1787,30 @@ private:
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
+    return mtmd_init_from_file_impl(mmproj_fname, text_model, ctx_params, false);
+}
+
+mtmd_context * mtmd_init_from_file_impl(const char * mmproj_fname,
+        const llama_model * text_model,
+        const mtmd_context_params & ctx_params,
+        bool host_weights_strict) {
     try {
-        return new mtmd_context(mmproj_fname, text_model, ctx_params);
+        return new mtmd_context(mmproj_fname, text_model, ctx_params, false, host_weights_strict);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+mtmd_context * mtmd_init_from_ctx(const mtmd_context * src,
+        const struct llama_model * text_model,
+        const struct mtmd_context_params ctx_params) {
+    if (src == nullptr) {
+        LOG_ERR("%s: null source context\n", __func__);
+        return nullptr;
+    }
+    try {
+        return new mtmd_context(src, text_model, ctx_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
@@ -5051,6 +5151,14 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * 
     float * data = batch->output.data();
     const size_t width = batch->ctx->n_embd_out();
     return (offset + mtmd_input_chunk_get_n_tokens(chunk))*width <= batch->output.host.size() ? data + offset*width : nullptr;
+}
+
+void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx) {
+    GGML_ASSERT(batch != nullptr);
+    GGML_ASSERT(ctx   != nullptr);
+    GGML_ASSERT(batch->ctx->n_embd_out() == ctx->n_embd_out() &&
+            "mtmd_batch_set_ctx: contexts disagree on the embedding width");
+    batch->ctx = ctx;
 }
 
 bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {

@@ -713,13 +713,15 @@ llama_context::~llama_context() {
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
 
-    if (sched_child) {
+    // sched_release() clears sched_child, so unregister by the parent pointer; the erase is a no-op if never registered
+    if (ctx_parent) {
         auto & children = ctx_parent->ctx_children;
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
-    if (!model.no_alloc() && !opt_ctx) {
+    // a released context has no scheduler left to check (see sched_release)
+    if (sched && !model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
             ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -1015,14 +1017,63 @@ llama_context * llama_context::sched_shared_parent() const {
 
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
-    if (root != this) {
+    // a released context has no sched, see sched_release()
+    if (root != this && root->sched) {
         ggml_backend_sched_synchronize(root->sched.get());
     }
     for (llama_context * child : root->ctx_children) {
-        if (child != this) {
+        if (child != this && child->sched) {
             ggml_backend_sched_synchronize(child->sched.get());
         }
     }
+}
+
+void llama_context::sched_release() {
+    if (!sched) {
+        return;
+    }
+    // Hand the compute buffers back. The scheduler owns them through its
+    // graph allocator, so freeing it is the only way to release the
+    // per-ubatch scratch, and it sits idle between requests.
+    // Nothing is lost: sched_reserve() runs at the top of both encode() and
+    // decode(), so the next call rebuilds the scheduler from the same
+    // worst-case graph. The caller only pays the reserve, not a reload.
+    // Children share the parent buffers, so sync the whole family and
+    // release the children first: a child scheduler still references the
+    // parent scheduler until it is reset.
+    sched_sync_family();
+    const std::vector<llama_context *> children = ctx_children;
+    for (llama_context * child : children) {
+        child->sched_release();
+    }
+    // a child owns no buffers, the parent scheduler holds them
+    size_t released = 0;
+    if (!sched_child) {
+        for (size_t i = 0; i < backend_ptrs.size(); i++) {
+            released += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        }
+    }
+    // reset the graph results, keep the unique_ptrs: sched_reserve() reuses them
+    gf_res_prev_active = nullptr;
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    if (gf_res_reserve) {
+        gf_res_reserve->reset();
+    }
+    sched.reset();
+    sched_child = false;
+
+    // the compute buffer held the MoE cache banks, they are rebuilt by the next graphs
+    if (moe_cache) {
+        moe_cache->borrow_invalidate();
+    }
+
+    sched_need_reserve = true;
+    sched_released     = true;
+    LLAMA_LOG_INFO("%s: released %.2f MiB of compute buffers\n", __func__, released / (1024.0 * 1024.0));
 }
 
 void llama_context::sched_reserve() {
@@ -1034,6 +1085,12 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+
+    // after sched_release(), reserve only the tg graph the released buffers
+    // held: a worst-case pp reserve would need more VRAM than was released
+    // (the buffers shrank by realloc), and fail when free VRAM dropped
+    const bool released = sched_released;
+    sched_released = false;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -1121,7 +1178,7 @@ void llama_context::sched_reserve() {
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
-    {
+    if (!released) {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
                 model.no_alloc(), model.no_alloc() ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
@@ -1146,6 +1203,17 @@ void llama_context::sched_reserve() {
         n_input_tensors_pp = this->n_input_tensors;
 
         graph_has_logits = get_gf_res_reserve()->get_logits() != nullptr;
+    } else {
+        // released: reserve only the tg graph, the same shape as the released buffers
+        auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), model.no_alloc());
+        if (!gf) {
+            throw std::runtime_error("failed to allocate compute tg buffers");
+        }
+        n_splits_tg        = ggml_backend_sched_get_n_splits(sched.get());
+        n_nodes_tg         = ggml_graph_n_nodes(gf);
+        n_inputs_tg        = get_gf_res_reserve()->inputs.size();
+        n_input_tensors_tg = this->n_input_tensors;
+        graph_has_logits   = get_gf_res_reserve()->get_logits() != nullptr;
     }
 
     // the margin covers the small graphs that need more than the measured one, and the alignment and padding of the banks
@@ -1159,13 +1227,19 @@ void llama_context::sched_reserve() {
     }
 
     // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
-    if (sched_created && !sched_child && moe_cache && memory &&
+    if (sched_created && !released && !sched_child && moe_cache && memory &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
         moe_cache->warmup();
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
-    if (cparams.training) {
+    if (released) {
+        // already reserved above; pp stats mirror tg, pp graphs grow by realloc
+        n_splits_pp        = n_splits_tg;
+        n_nodes_pp         = n_nodes_tg;
+        n_inputs_pp        = n_inputs_tg;
+        n_input_tensors_pp = n_input_tensors_tg;
+    } else if (cparams.training) {
         // no tg graph for training
         n_splits_tg = n_splits_pp;
         n_nodes_tg  = n_nodes_pp;
@@ -1182,7 +1256,7 @@ void llama_context::sched_reserve() {
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
-    {
+    if (!released) {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
         ggml_cgraph * gf = nullptr;
@@ -5204,6 +5278,10 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+void llama_sched_release(llama_context * ctx) {
+    ctx->sched_release();
 }
 
 float * llama_get_logits(llama_context * ctx) {
