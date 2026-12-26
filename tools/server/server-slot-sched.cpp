@@ -982,8 +982,22 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // with prompt sharing, an empty slot can copy the shared prefix from a donor,
+    // so a slot that has a prompt is kept for direct reuse by later requests
+    bool empty_slot_for_sharing = false;
+
+    if (ret == nullptr && share_prompt) {
+        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        if (!free_slots.empty() && free_slots[0]->prompt->n_tokens() == 0) {
+            ret = free_slots[0];
+            empty_slot_for_sharing = true;
+
+            SLT_INF(*ret, "%s", "selected empty slot for prompt sharing\n");
+        }
+    }
+
     // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
+    if (!empty_slot_for_sharing && slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
 
         for (const auto & slot : slots) {
@@ -1091,28 +1105,42 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
     int32_t n_done_best = 0;
 
     for (const auto & slot : slots) {
-        if (!slot.can_donate || !slot.is_processing || slot.task == nullptr || slot.id == id_slot) {
+        if (!slot.can_donate || slot.id == id_slot) {
             continue;
         }
 
+        // a busy slot donates its live task, an idle slot its cached prompt
+        const server_tokens & donor_tokens = slot.task ? slot.task->tokens : slot.prompt->tokens;
+
         // what the slot has now, and what it has once its prompt is processed
-        const int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
-        int32_t       n_cur  = slot.task->tokens.get_common_prefix(task.tokens);
+        int32_t n_done = slot.prompt->get_shareable_prefix(task.tokens, donor_exact);
+        int32_t n_cur  = donor_tokens.get_common_prefix(task.tokens);
 
-        if (donor_exact) {
-            // the task needs at least 1 token of its own to evaluate [TAG_PROMPT_LOGITS]
-            if (n_cur > 0 && n_cur == (int32_t) task.tokens.size()) {
-                n_cur--;
+        if (slot.is_processing) {
+            if (donor_exact) {
+                // the task needs at least 1 token of its own to evaluate [TAG_PROMPT_LOGITS]
+                if (n_cur > 0 && n_cur == (int32_t) task.tokens.size()) {
+                    n_cur--;
 
-                // the split would be inside a media chunk
-                if (task.tokens[n_cur] == LLAMA_TOKEN_NULL) {
+                    // the split would be inside a media chunk
+                    if (task.tokens[n_cur] == LLAMA_TOKEN_NULL) {
+                        n_cur = 0;
+                    }
+                }
+
+                // the slot is already past the shared tokens
+                if (slot.n_task_done > n_cur) {
                     n_cur = 0;
                 }
             }
+        } else {
+            // the cells of an idle slot only go up to pos_max
+            n_cur  = std::min(n_cur,  slot.pos_max + 1);
+            n_done = std::min(n_done, slot.pos_max + 1);
 
-            // the slot is already past the shared tokens
-            if (slot.n_task_done > n_cur) {
-                n_cur = 0;
+            if (donor_exact && n_done < n_cur) {
+                // the live state is past the split, only a checkpoint can be shared
+                n_cur = n_done;
             }
         }
 

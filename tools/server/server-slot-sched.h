@@ -226,6 +226,9 @@ struct server_slot_info {
 
     int32_t n_ctx = 0;
 
+    // the max position of the KV cells of the slot, -1 if it holds none
+    int32_t pos_max = -1;
+
     // the slot runs a task whose prompt a new task can copy, see select_donor()
     bool can_donate = false;
 
@@ -266,6 +269,9 @@ struct server_slot_sched {
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
+
+    // prompt sharing is enabled: an empty slot can copy the shared prefix from a donor
+    bool share_prompt = false;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
