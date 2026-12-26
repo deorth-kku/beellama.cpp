@@ -1700,6 +1700,7 @@ private:
 
             can_share_prompt = reason == nullptr;
             slot_sched.donor_exact = share_prompt_exact;
+            slot_sched.share_prompt = can_share_prompt;
 
             if (can_share_prompt) {
                 SRV_INF("prompt sharing between slots is enabled%s\n", share_prompt_exact ? " (copy at the end of the shared tokens only)" : "");
@@ -2004,6 +2005,7 @@ private:
         for (const server_slot & slot : slots) {
             server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
 
+            info.pos_max = (int32_t) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
             info.is_alora = lora_all_alora(slot.lora);
@@ -2027,7 +2029,7 @@ private:
             && task.n_tokens_shared == 0;
     }
 
-    // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
+    // a slot that the task can copy the start of its prompt from, busy or idle, call after the prompt cache update
     server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
         if (!can_share_prompt || !can_share_task(task)) {
             return {};
@@ -2043,9 +2045,13 @@ private:
         for (size_t i = 0; i < infos.size(); i++) {
             const server_slot & other = slots[i];
             infos[i].can_donate = other.is_processing()
-                && other.task->type == task.type
-                && can_share_task(*other.task)
-                && are_lora_equal(other.lora, task_loras);
+                ? other.task->type == task.type
+                  && can_share_task(*other.task)
+                  && are_lora_equal(other.lora, task_loras)
+                : other.task == nullptr
+                  && !other.prompt.tokens.empty()
+                  && infos[i].pos_max >= 0
+                  && are_lora_equal(other.lora, task_loras);
 
             const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
             infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
@@ -2162,7 +2168,6 @@ private:
 
     // return true if at least one slot has been cleared
     // TODO: improve logic
-    //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
     bool try_clear_idle_slots() {
@@ -2172,21 +2177,25 @@ private:
             return res;
         }
 
+        // purge the least recently used slot, the others may serve a donor again soon
+        server_slot * lru = nullptr;
+
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
 
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
-
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+            if (lru == nullptr || slot.t_last_used < lru->t_last_used) {
+                lru = &slot;
             }
+        }
+
+        if (lru != nullptr) {
+            SRV_WRN("purging slot %d with %zu tokens\n", lru->id, lru->prompt.tokens.size());
+
+            lru->prompt_clear();
+
+            res = true;
         }
 
         return res;
@@ -3408,19 +3417,28 @@ private:
                     }
 
                     if (donor.id_slot != -1) {
-                        const server_slot & slot_donor = *get_slot_by_id(donor.id_slot);
+                        server_slot & slot_donor = *get_slot_by_id(donor.id_slot);
 
-                        SLT_INF(*slot, "waiting for slot %d to process the first %d tokens of the prompt\n", donor.id_slot, donor.n_tokens);
-                        SLT_DBG(*slot, "%s", "__TEST_TAG_WAIT_DONOR_SLOT__\n");
+                        if (slot_donor.is_processing()) {
+                            SLT_INF(*slot, "waiting for slot %d to process the first %d tokens of the prompt\n", donor.id_slot, donor.n_tokens);
+                            SLT_DBG(*slot, "%s", "__TEST_TAG_WAIT_DONOR_SLOT__\n");
 
-                        slot->id_slot_donor  = donor.id_slot;
-                        slot->id_task_donor  = slot_donor.task->id;
-                        slot->n_tokens_donor = donor.n_tokens;
+                            slot->id_slot_donor  = donor.id_slot;
+                            slot->id_task_donor  = slot_donor.task->id;
+                            slot->n_tokens_donor = donor.n_tokens;
 
-                        slot->state = SLOT_STATE_WAIT_OTHER;
+                            slot->state = SLOT_STATE_WAIT_OTHER;
+                        } else {
+                            // an idle donor has the tokens already, the copy is immediate
+                            SLT_INF(*slot, "copying the first %d tokens of the prompt from slot %d\n", donor.n_tokens, donor.id_slot);
+                            SLT_DBG(*slot, "%s", "__TEST_TAG_SHARE_PROMPT__\n");
+
+                            slot_donor.copy_prefix_to(*slot, donor.n_tokens, share_prompt_exact);
+                        }
                     }
 
-                    cache_idle_slots();
+                    // keep the donor: its cells are shared with the task and its prompt can serve again
+                    cache_idle_slots(donor.id_slot);
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
