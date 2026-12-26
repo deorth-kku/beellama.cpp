@@ -461,7 +461,7 @@ std::string var_to_str(const std::array<int32_t, GGML_MAX_OP_PARAMS / sizeof(int
     return oss.str();
 }
 
-static bool isinf_or_max(float f) {
+bool isinf_or_max(float f) {
     return std::isinf(f) || f == FLT_MAX || f == -FLT_MAX;
 }
 

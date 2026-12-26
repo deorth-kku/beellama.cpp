@@ -23,6 +23,7 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-internal.h"
 #include "base64.hpp"
 
 #include <algorithm>
@@ -32,6 +33,7 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <functional>
 #include <random>
 #include <utility>
 #include <fstream>
@@ -1020,9 +1022,20 @@ struct server_slot {
     }
 };
 
+// Lets the caller lend the LLM's compute buffers to the vision encoder for the
+// duration of one encode. acquire() releases those buffers and returns a
+// GPU-resident, host-weights mmproj context, or nullptr to encode on the host
+// as before; release() gives the context - and with it the VRAM - straight back.
+// See llama_sched_release() and mtmd_batch_set_ctx().
+struct mtmd_host_weights_swap {
+    std::function<mtmd_context *()>     acquire;
+    std::function<void(mtmd_context *)> release;
+};
+
 // encode the mtmd chunk at idx, batched with as many of the next chunks as possible
 // returns 0 on success
-static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx) {
+static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, size_t idx,
+        const mtmd_host_weights_swap * swap) {
     if (cache.contains(idx)) {
         return 0;
     }
@@ -1030,7 +1043,31 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
 
-    mtmd::batch_ptr mbatch(mtmd_batch_init(mctx));
+    // If the caller offered a swap, encode on a borrowed GPU projector: its
+    // compute buffer comes from the LLM's per-ubatch scratch, which is idle
+    // until the decode below. Guard it so an error path cannot leak the VRAM.
+    struct borrowed_ctx {
+        const mtmd_host_weights_swap * swap = nullptr;
+        mtmd_context *         ctx  = nullptr;
+        void give_back() {
+            if (ctx != nullptr) {
+                swap->release(ctx);
+                ctx = nullptr;
+            }
+        }
+        ~borrowed_ctx() { give_back(); }
+    } gpu;
+
+    mtmd_context * enc_ctx = mctx;
+    if (swap != nullptr && swap->acquire && swap->release) {
+        gpu.swap = swap;
+        gpu.ctx  = swap->acquire();
+        if (gpu.ctx != nullptr) {
+            enc_ctx = gpu.ctx;
+        }
+    }
+
+    mtmd::batch_ptr mbatch(mtmd_batch_init(enc_ctx));
     int32_t res = mtmd_batch_add_chunk(mbatch.get(), chunk.get());
     GGML_ASSERT(res == 0); // we should never have an empty batch
 
@@ -1056,6 +1093,18 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
 
     cache = {};
     res = mtmd_batch_encode(mbatch.get());
+
+    if (gpu.ctx != nullptr) {
+        // The result is host memory owned by the batch, so the borrowed
+        // context is only needed for the embedding width from here on.
+        // Re-point the batch at the persistent projector and return the VRAM
+        // now: the decode below re-reserves the compute buffers, and the two
+        // must not be resident at the same time. Unconditional, so a failed
+        // encode cannot leave the batch pointing at a freed context.
+        mtmd_batch_set_ctx(mbatch.get(), mctx);
+        gpu.give_back();
+    }
+
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -1070,12 +1119,13 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, size_t idx, size_t & n_tokens_out,
+        const mtmd_host_weights_swap * swap) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
     const auto & chunk = input_tokens.find_chunk(idx);
-    if (encode_mtmd_chunk(slot, mbatch, idx) != 0) {
+    if (encode_mtmd_chunk(slot, mbatch, idx, swap) != 0) {
         return -1;
     }
 
@@ -1137,6 +1187,62 @@ public:
 
     bool has_cap_chat() const {
         return mtmd_cap.chat;
+    }
+
+    // Hooks for --mmproj-host-weights (lazy). The persistent projector stays
+    // on the host, where it costs only RAM and no VRAM; for the duration of
+    // one encode we hand the LLM's per-ubatch compute buffers back
+    // (llama_sched_release()) and load a GPU-resident, host-weights projector
+    // into that space. The weights stay pinned in host RAM, so only the
+    // scheduler's per-split weight copies and the compute buffer need VRAM,
+    // and both go back when the transient context is freed. No weights move
+    // between devices: the transient context reads the same mmproj file.
+    mtmd_host_weights_swap mmproj_host_weights_hooks() {
+        mtmd_host_weights_swap swap;
+        swap.acquire = [this]() -> mtmd_context * {
+            if (params_base.mmproj.path.empty() || !params_base.mmproj_host_weights) {
+                return nullptr;
+            }
+            const int64_t t_start = ggml_time_us();
+            llama_sched_release(ctx_tgt);
+            if (ctx_dft) {
+                llama_sched_release(ctx_dft);
+            }
+            mtmd_context_params mp = mtmd_context_params_default();
+            mp.use_gpu          = true;
+            mp.host_weights     = true;
+            mp.device           = params_base.mmproj_device;
+            mp.print_timings    = false;
+            mp.warmup           = false; // one-shot: a warmup encode would double the cost
+            mp.n_threads        = params_base.cpuparams.n_threads;
+            mp.flash_attn_type  = params_base.flash_attn_type;
+            mp.image_min_tokens = params_base.image_min_tokens;
+            mp.image_max_tokens = params_base.image_max_tokens;
+            mp.batch_max_tokens = params_base.mtmd_batch_max_tokens;
+            const std::string media_marker = get_media_marker();
+            mp.media_marker     = media_marker.c_str();
+            // build from the retained host context, which skips the per-request
+            // GGUF open/parse and file read; fall back to the file path if that fails
+            mtmd_context * gpu = mctx ? mtmd_init_from_ctx(mctx, model_tgt, mp) : nullptr;
+            if (gpu == nullptr) {
+                gpu = mtmd_init_from_file(params_base.mmproj.path.c_str(), model_tgt, mp);
+            }
+            if (gpu == nullptr) {
+                // The compute buffers are already gone, which costs nothing:
+                // the next decode re-reserves them. Fall back to the host
+                // projector for this request.
+                SRV_WRN("%s", "mmproj host-weights lazy: could not place the projector on the GPU, encoding on the host\n");
+                return nullptr;
+            }
+            SRV_INF("mmproj host-weights lazy: projector on GPU after %.0f ms\n", (ggml_time_us() - t_start) / 1000.0);
+            return gpu;
+        };
+        swap.release = [](mtmd_context * gpu) {
+            const int64_t t_start = ggml_time_us();
+            mtmd_free(gpu);
+            SRV_DBG("mmproj host-weights lazy: projector released after %.0f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        };
+        return swap;
     }
 
     server_decision_context decision;
@@ -1372,7 +1478,13 @@ private:
         const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
-            mparams.use_gpu          = params_base.mmproj_use_gpu;
+            // --mmproj-host-weights is lazy in the server: the persistent
+            // projector computes on the CPU (no VRAM at startup or on text-only
+            // requests), but its weights are pinned host memory, so a GPU
+            // host-weights context borrowed per image encode shares the same
+            // buffer via mmproj_host_weights_hooks().
+            mparams.use_gpu          = params_base.mmproj_host_weights ? false : params_base.mmproj_use_gpu;
+            mparams.host_weights     = params_base.mmproj_host_weights;
             mparams.device           = params_base.mmproj_device;
             mparams.print_timings    = false;
             mparams.n_threads        = params_base.cpuparams.n_threads;
@@ -1531,7 +1643,8 @@ private:
                 }
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+            // the fit counted pinned weights as host memory: a pin failure now must not fall back to device memory
+            mctx = mtmd_init_from_file_impl(mmproj_path.c_str(), model_tgt, mparams, params_base.fit_params);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
@@ -4821,7 +4934,9 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            const mtmd_host_weights_swap swap = mmproj_host_weights_hooks();
+                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out,
+                                    params_base.mmproj_host_weights ? &swap : nullptr);
                         });
 
                         if (res != 0) {
@@ -5028,7 +5143,9 @@ private:
             if (!slot.mbatch.contains(cur_token_idx)) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    const mtmd_host_weights_swap swap = mmproj_host_weights_hooks();
+                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx,
+                            params_base.mmproj_host_weights ? &swap : nullptr);
                 });
             }
 

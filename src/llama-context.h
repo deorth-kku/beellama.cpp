@@ -58,6 +58,10 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
 
+    // release the backend scheduler and hand its compute buffers back to the
+    // backend allocator; the next encode()/decode() re-reserves them
+    void sched_release();
+
     void synchronize();
 
     const llama_model   & get_model()   const;
@@ -453,6 +457,10 @@ private:
 
     // the last result of resolve_act_type(), it is logged again only when it changes
     std::string act_type_msg;
+
+    // set by sched_release(): the next reserve rebuilds only the tg graph the
+    // released buffers held, pp graphs grow by realloc instead of worst-case
+    bool sched_released = false;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
