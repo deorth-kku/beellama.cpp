@@ -67,7 +67,16 @@ struct server_prompt {
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 
+    // whether a live state ending at pos_next is reusable when tokens are evaluated after it
+    static bool live_state_ok(llama_pos pos_next, int32_t n_swa, llama_pos pos_min);
+
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
+
+    // tokens of input the live state can share by itself: the whole live prompt, when it is a prefix of input
+    int32_t get_live_shareable_prefix(const server_tokens & input) const;
+
+    // tokens of input a checkpoint can share: the live state is ignored
+    int32_t get_checkpoint_shareable_prefix(const server_tokens & input) const;
 };
 
 struct server_prompt_data {
@@ -229,7 +238,8 @@ struct server_slot_info {
 
     int32_t n_ctx = 0;
 
-    // the max position of the KV cells of the slot, -1 if it holds none
+    // the min/max position of the KV cells of the slot, -1 if it holds none
+    int32_t pos_min = -1;
     int32_t pos_max = -1;
 
     // the slot runs a task whose prompt a new task can copy, see select_donor()
@@ -275,6 +285,9 @@ struct server_slot_sched {
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
+
+    // bounded SWA: only the live end of the donor prompt can be copied, and only when its state still holds the window of the next token; a checkpoint is the fallback
+    int32_t donor_n_swa = 0;
 
     // prompt sharing is enabled: an empty slot can copy the shared prefix from a donor
     bool share_prompt = false;

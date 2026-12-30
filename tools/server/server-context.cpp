@@ -1795,6 +1795,17 @@ private:
                 reason = "not compatible with --context-shift";
             } else if (params_base.n_cache_reuse > 0) {
                 reason = "not compatible with --cache-reuse";
+            } else if (n_swa > 0) {
+                if (ctx_dft) {
+                    reason = "not supported with a sliding window and a draft model";
+                } else if (n_swa_reuse != n_swa || ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                    reason = "not supported by the memory of this model";
+                } else if (!llama_uses_kv_rows(ctx_tgt)) {
+                    reason = "the model does not use KV rows";
+                } else {
+                    // the SWA cache keeps only the live window, so copy only at the end of the donor prompt
+                    share_prompt_exact = true;
+                }
             } else if (!is_supported(ctx_tgt_seq_rm_type)) {
                 reason = "not supported by the memory of this model";
             } else if (ctx_dft && !is_supported(ctx_dft_seq_rm_type)) {
@@ -1807,6 +1818,7 @@ private:
 
             can_share_prompt = reason == nullptr;
             slot_sched.donor_exact = share_prompt_exact;
+            slot_sched.donor_n_swa = n_swa;
             slot_sched.share_prompt = can_share_prompt;
 
             if (can_share_prompt) {
@@ -2112,6 +2124,7 @@ private:
         for (const server_slot & slot : slots) {
             server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
 
+            info.pos_min = (int32_t) llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
             info.pos_max = (int32_t) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
@@ -2188,7 +2201,7 @@ private:
             const bool is_pending = same_task &&
                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
-            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+            int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
                 ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
 
             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
@@ -2201,6 +2214,18 @@ private:
             }
 
             const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact);
+
+            // bounded SWA: copy the live end only if the window of the next token is there, otherwise fall back to a checkpoint
+            if (n_swa > 0 && can_share_prompt) {
+                const auto pos_next = donor.prompt.tokens.pos_next(n_donor);
+                const auto mem = llama_get_memory(ctx_tgt);
+                const auto p_min = llama_memory_seq_pos_min(mem, donor.id);
+                const auto p_max = llama_memory_seq_pos_max(mem, donor.id);
+                const bool safe_live = n_donor == donor.prompt.n_tokens() && n_donor < (int32_t) slot.task->n_tokens() && p_max == pos_next - 1 && server_prompt::live_state_ok(pos_next, n_swa, p_min);
+                if (!safe_live) {
+                    n_donor = donor.prompt.get_checkpoint_shareable_prefix(slot.task->tokens);
+                }
+            }
 
             if (n_donor > n_have) {
                 SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
@@ -4711,11 +4736,9 @@ private:
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
-                                const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-                                if (pos_min == -1) {
-                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
-                                }
+                                // no live cells, e.g. the SWA window slid past the shared prefix: fall back to a checkpoint
+                                const auto pos_min_live = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                                const auto pos_min = pos_min_live == -1 ? INT32_MAX : pos_min_live;
 
                                 // when the prompt prefix does not match, print the tokens around the mismatch
                                 // this is useful for debugging prompt caching
